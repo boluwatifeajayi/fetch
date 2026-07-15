@@ -1,0 +1,62 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// No `url` here (Prisma 7 no longer allows it in schema files) — the
+// connection string is supplied via a driver adapter in
+// order.repository.ts and via prisma.config.ts for the CLI.
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PREPARING
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+model Order {
+  id           String      @id @default(cuid())
+
+  // References auth-service's User.id and restaurant-service's
+  // Restaurant.id. Both are plain strings, never real FKs — each service
+  // owns its own database, so cross-service referential integrity is
+  // enforced by the HTTP calls that created this row, not by Postgres.
+  userId       String
+  restaurantId String
+
+  status       OrderStatus @default(PENDING)
+  totalAmount  Decimal     @db.Decimal(10, 2)
+
+  items        OrderItem[]
+
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  @@index([userId])
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id])
+
+  // References restaurant-service's MenuItem.id — same cross-service
+  // caveat as Order.restaurantId above.
+  menuItemId String
+
+  // Snapshotted at order time rather than joined live from restaurant-service:
+  // menu prices/names change, but an order must always reflect what the
+  // customer actually agreed to pay when they placed it. If we joined live
+  // instead, a price change next week would silently rewrite last week's
+  // receipt.
+  nameSnapshot  String
+  priceSnapshot Decimal @db.Decimal(10, 2)
+
+  quantity  Int
+
+  @@index([orderId])
+}

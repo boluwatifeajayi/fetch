@@ -1,0 +1,11 @@
+node_modules
+dist
+.env
+.DS_Store
+
+/generated/prisma
+
+# RS256 key pair is per-environment and must never be committed.
+# Other services fetch the public key via GET /auth/public-key at runtime,
+# not by reading this repo's filesystem, so ignoring the whole dir is safe.
+keys/

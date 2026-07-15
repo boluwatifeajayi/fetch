@@ -1,0 +1,7 @@
+allowBuilds:
+  '0': '@prisma/engines'
+  '1': bcrypt
+  '2': esbuild
+  '3': prisma
+  '@prisma/engines': set this to true or false
+  prisma: set this to true or false

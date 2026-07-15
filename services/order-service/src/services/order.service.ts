@@ -1,0 +1,91 @@
+// Default import + destructure for the runtime value (Prisma.Decimal is used
+// below) — see order.repository.ts for why plain named imports break under
+// real ESM with this Prisma version.
+import pkg from '@prisma/client';
+const { Prisma } = pkg;
+import type { OrderStatus } from '@prisma/client';
+import { OrderRepository } from '../repositories/order.repository.js';
+import * as restaurantClient from '../clients/restaurant.client.js';
+import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
+import { assertValidTransition } from './order-status.state-machine.js';
+
+const orderRepository = new OrderRepository();
+
+export interface CreateOrderItemInput {
+  menuItemId: string;
+  // restaurant-service's availability endpoint is deliberately minimal
+  // (id, is_available, price only) so it can't confirm an item's name.
+  // The display name comes from the client's own view of the menu instead;
+  // only price and availability get re-verified server-side here, since
+  // those are what actually affect money and order validity.
+  name: string;
+  quantity: number;
+}
+
+export async function createOrder(
+  userId: string,
+  restaurantId: string,
+  items: CreateOrderItemInput[]
+) {
+  // The one real inter-service HTTP call in Phase 1. If restaurant-service
+  // is unreachable, getMenuItemAvailability rejects and this whole order
+  // creation fails — see clients/restaurant.client.ts for why (no
+  // retries/circuit breaker yet, by design, for Phase 1).
+  const checks = await Promise.all(
+    items.map(async (item) => ({
+      item,
+      availability: await restaurantClient.getMenuItemAvailability(item.menuItemId),
+    }))
+  );
+
+  const unavailable = checks.filter(
+    ({ availability }) => availability === null || !availability.is_available
+  );
+  if (unavailable.length > 0) {
+    const ids = unavailable.map(({ item }) => item.menuItemId).join(', ');
+    throw new OrderRejectedError(
+      `Order rejected: the following menu items are unavailable: ${ids}`
+    );
+  }
+
+  let totalAmount = new Prisma.Decimal(0);
+  const orderItems = checks.map(({ item, availability }) => {
+    const priceSnapshot = new Prisma.Decimal(availability!.price);
+    totalAmount = totalAmount.add(priceSnapshot.mul(item.quantity));
+    return {
+      menuItemId: item.menuItemId,
+      nameSnapshot: item.name,
+      priceSnapshot,
+      quantity: item.quantity,
+    };
+  });
+
+  return orderRepository.create({ userId, restaurantId, totalAmount, items: orderItems });
+}
+
+export async function getOrderById(id: string, requesterId: string) {
+  const order = await orderRepository.findById(id);
+  if (!order) {
+    throw new NotFoundError(`Order ${id} not found`);
+  }
+  if (order.userId !== requesterId) {
+    throw new ForbiddenError('You do not have permission to view this order');
+  }
+  return order;
+}
+
+export async function listOrdersForUser(userId: string) {
+  return orderRepository.findByUserId(userId);
+}
+
+export async function updateOrderStatus(id: string, newStatus: OrderStatus) {
+  const order = await orderRepository.findById(id);
+  if (!order) {
+    throw new NotFoundError(`Order ${id} not found`);
+  }
+  // TODO(phase 2): restrict this to the restaurant/driver/admin role that's
+  // allowed to make this specific transition, once a role model exists.
+  // Phase 1 only requires *some* valid token (see requireAuth on the route).
+  assertValidTransition(order.status, newStatus);
+  return orderRepository.updateStatus(id, newStatus);
+}

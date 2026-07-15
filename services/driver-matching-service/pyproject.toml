@@ -1,0 +1,12 @@
+[project]
+name = "driver-matching-service"
+version = "0.1.0"
+description = "Driver matching service boilerplate in Python and FastAPI"
+dependencies = [
+    "fastapi>=0.111.0",
+    "uvicorn>=0.30.0",
+    "pydantic-settings>=2.2.1",
+    "sqlalchemy>=2.0",
+    "psycopg[binary]>=3.1",
+    "alembic>=1.13",
+]
