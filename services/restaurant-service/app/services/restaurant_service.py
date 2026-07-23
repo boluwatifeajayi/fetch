@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from sqlalchemy.orm import Session
@@ -6,12 +7,15 @@ from app.core.exceptions import ForbiddenError, NotFoundError
 from app.models.restaurant import Restaurant
 from app.schemas.restaurant import RestaurantCreate, RestaurantUpdate
 
+logger = logging.getLogger(__name__)
+
 
 def create_restaurant(db: Session, data: RestaurantCreate, owner_id: str) -> Restaurant:
     restaurant = Restaurant(**data.model_dump(), owner_id=owner_id)
     db.add(restaurant)
     db.commit()
     db.refresh(restaurant)
+    logger.info(f"restaurant {restaurant.id} created by owner {owner_id}")
     return restaurant
 
 

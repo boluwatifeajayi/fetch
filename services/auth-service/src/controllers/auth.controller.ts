@@ -5,7 +5,9 @@ import { config } from '../config/index.js';
 export const signup = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { email, password, firstName, lastName } = req.body;
+    req.log.info({ email }, 'signing up user');
     const result = await authService.signup(email, password, firstName, lastName);
+    req.log.info({ userId: result.user.id }, 'user signed up');
     res.status(201).json(result);
   } catch (error) {
     next(error);
@@ -15,7 +17,9 @@ export const signup = async (req: Request, res: Response, next: NextFunction): P
 export const login = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { email, password } = req.body;
+    req.log.info({ email }, 'logging in user');
     const result = await authService.login(email, password);
+    req.log.info({ userId: result.user.id }, 'user logged in');
     res.status(200).json(result);
   } catch (error) {
     next(error);

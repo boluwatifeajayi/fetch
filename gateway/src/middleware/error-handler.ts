@@ -6,7 +6,7 @@ import { AppError } from '../errors/app-error.js';
 // it's unused (removing it breaks that detection).
 export function errorHandler(
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   _next: NextFunction
 ): void {
@@ -15,6 +15,8 @@ export function errorHandler(
     return;
   }
 
-  console.error(err);
+  // req.log is always set by the request-id middleware, which runs before
+  // every route — no fallback to console.error needed.
+  req.log.error({ err }, 'unhandled error');
   res.status(500).json({ error: 'InternalServerError', message: 'Something went wrong' });
 }

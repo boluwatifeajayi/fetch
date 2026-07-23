@@ -1,7 +1,6 @@
 import express, { Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import morgan from 'morgan';
 import healthRoutes from './routes/health.routes.js';
 import proxyRoutes from './routes/proxy.routes.js';
 import { requestId } from './middleware/request-id.js';
@@ -11,8 +10,19 @@ const app: Express = express();
 
 app.use(helmet());
 app.use(cors());
-app.use(morgan('dev'));
+// Structured JSON access log, replacing morgan — every line carries the
+// same requestId every other service logs for this request.
 app.use(requestId);
+app.use((req, res, next) => {
+  const start = Date.now();
+  res.on('finish', () => {
+    req.log.info(
+      { method: req.method, path: req.originalUrl, statusCode: res.statusCode, durationMs: Date.now() - start },
+      'request handled'
+    );
+  });
+  next();
+});
 
 // No express.json() here: parsing the body would consume the request
 // stream, and http-proxy-middleware needs that stream untouched to pipe

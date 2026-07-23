@@ -4,7 +4,13 @@ import * as orderService from '../services/order.service.js';
 export const createOrder = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { restaurantId, items } = req.body;
-    const order = await orderService.createOrder(req.user!.userId, restaurantId, items);
+    const order = await orderService.createOrder(
+      req.user!.userId,
+      restaurantId,
+      items,
+      req.requestId,
+      req.log
+    );
     res.status(201).json(order);
   } catch (error) {
     next(error);

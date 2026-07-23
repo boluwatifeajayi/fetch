@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from sqlalchemy.orm import Session
@@ -9,8 +10,15 @@ from app.schemas.refund import RefundCreate
 from app.schemas.transaction import TransactionCreate
 from app.services import stripe_client
 
+logger = logging.getLogger(__name__)
+
 
 def create_transaction(db: Session, data: TransactionCreate) -> Transaction:
+    # If this arrived as part of the order flow, this carries the same
+    # X-Request-ID as the original "place order" call — not automatic yet
+    # (order-service doesn't call this endpoint itself in Phase 1), but the
+    # plumbing is ready for when it does.
+    logger.info(f"creating payment transaction for order {data.order_id}")
     existing = db.query(Transaction).filter(Transaction.order_id == data.order_id).first()
     if existing is not None:
         raise ConflictError(f"A transaction already exists for order {data.order_id}")
@@ -30,6 +38,7 @@ def create_transaction(db: Session, data: TransactionCreate) -> Transaction:
     db.add(transaction)
     db.commit()
     db.refresh(transaction)
+    logger.info(f"transaction {transaction.id} created for order {data.order_id}: {transaction.status}")
     return transaction
 
 
@@ -61,4 +70,5 @@ def create_refund(db: Session, transaction_id: uuid.UUID, data: RefundCreate) ->
     db.add(refund)
     db.commit()
     db.refresh(refund)
+    logger.info(f"refund {refund.id} created for transaction {transaction.id}: {refund.status}")
     return refund
