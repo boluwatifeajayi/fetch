@@ -2,7 +2,10 @@ import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
 import { logger } from '../config/logger.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
-const EXCHANGE = 'orders';
+// Shared by every service in the saga (order, payment, driver-matching,
+// notification) — one topic exchange, routing keys namespaced by
+// aggregate (order.*, payment.*, driver.*).
+export const EXCHANGE = 'saga-events';
 
 let channel: Channel | null = null;
 
@@ -43,9 +46,30 @@ export function initMessaging(): void {
     .catch((err) => {
       logger.warn(
         { err: (err as Error).message },
-        'initial RabbitMQ connection failed — order.created events will be skipped until connected'
+        'initial RabbitMQ connection failed — saga events will be skipped until connected'
       );
     });
+}
+
+// Fire-and-forget by design: never throws, so a RabbitMQ blip can never
+// fail the caller (whether that's order creation itself, or a saga step
+// reacting to another service's event). Every publish***  function below
+// is a thin, typed wrapper around this.
+function publish(routingKey: string, orderId: string, payload: object, requestId: string): void {
+  if (!channel) {
+    logger.warn({ routingKey, orderId }, 'RabbitMQ not connected, skipping publish');
+    return;
+  }
+  try {
+    channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(payload)), {
+      contentType: 'application/json',
+      persistent: true,
+      headers: { 'x-request-id': requestId },
+    });
+    logger.info({ routingKey, orderId, requestId }, `published ${routingKey}`);
+  } catch (err) {
+    logger.warn({ routingKey, orderId, err: (err as Error).message }, `failed to publish ${routingKey}`);
+  }
 }
 
 export interface OrderCreatedEvent {
@@ -56,25 +80,32 @@ export interface OrderCreatedEvent {
   requestId: string;
 }
 
-// Fire-and-forget by design: never throws, so a RabbitMQ blip can never
-// fail an order creation. Notification is explicitly not required for
-// the customer-facing response — that's the whole point of this phase.
+// Kicks off the saga: payment-service listens for this to charge the order.
 export function publishOrderCreated(event: OrderCreatedEvent): void {
-  if (!channel) {
-    logger.warn({ orderId: event.orderId }, 'RabbitMQ not connected, skipping order.created publish');
-    return;
-  }
-  try {
-    channel.publish(EXCHANGE, 'order.created', Buffer.from(JSON.stringify(event)), {
-      contentType: 'application/json',
-      persistent: true,
-      headers: { 'x-request-id': event.requestId },
-    });
-    logger.info({ orderId: event.orderId, requestId: event.requestId }, 'published order.created');
-  } catch (err) {
-    logger.warn(
-      { orderId: event.orderId, err: (err as Error).message },
-      'failed to publish order.created'
-    );
-  }
+  publish('order.created', event.orderId, event, event.requestId);
+}
+
+export interface OrderConfirmedEvent {
+  orderId: string;
+  userId: string;
+  requestId: string;
+}
+
+// Published once payment succeeded AND a driver was assigned — the
+// saga's happy-path end state.
+export function publishOrderConfirmed(event: OrderConfirmedEvent): void {
+  publish('order.confirmed', event.orderId, event, event.requestId);
+}
+
+export interface OrderCancelledEvent {
+  orderId: string;
+  userId: string;
+  requestId: string;
+  reason: string;
+}
+
+// Published once the compensating refund has completed — the saga's
+// failure-path end state.
+export function publishOrderCancelled(event: OrderCancelledEvent): void {
+  publish('order.cancelled', event.orderId, event, event.requestId);
 }

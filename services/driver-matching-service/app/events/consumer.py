@@ -1,0 +1,100 @@
+import asyncio
+import json
+import logging
+
+import aio_pika
+
+from app.core import messaging
+from app.core.config import settings
+from app.core.exceptions import ConflictError
+from app.core.logging import request_id_var
+from app.db.session import SessionLocal
+from app.schemas.assignment import AssignmentCreate
+from app.services import assignment_service
+
+logger = logging.getLogger(__name__)
+
+QUEUE_NAME = "driver-matching-service.saga-events"
+
+
+async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
+    db = SessionLocal()
+    try:
+        order_id = event["orderId"]
+        data = AssignmentCreate(order_id=order_id)
+        try:
+            # assignment_service.* is sync SQLAlchemy — run off the event
+            # loop so one slow DB call can't stall every other message/
+            # request this process is handling.
+            assignment = await asyncio.to_thread(assignment_service.create_assignment, db, data)
+        except ConflictError as exc:
+            if "already exists" in str(exc):
+                # Redelivered message for an order we've already assigned
+                # a driver to — idempotent no-op, not a failure.
+                logger.info(f"order {order_id} already has an assignment, skipping (idempotent)")
+                return
+            # "No available drivers to assign" — a real saga failure.
+            # This is the compensating-transaction trigger: payment-service
+            # listens for this and issues a refund, order-service listens
+            # for the refund and cancels the order.
+            logger.warning(f"no drivers available for order {order_id}: {exc}")
+            await messaging.publish_event(
+                "driver.assignment_failed",
+                {"orderId": order_id, "requestId": request_id, "reason": str(exc)},
+                request_id,
+            )
+            return
+
+        await messaging.publish_event(
+            "driver.assigned",
+            {"orderId": order_id, "driverId": str(assignment.driver_id), "requestId": request_id},
+            request_id,
+        )
+    except Exception as exc:
+        # Anything unexpected (not the two ConflictError cases above) —
+        # treat it the same as "couldn't assign a driver" so the saga
+        # still compensates rather than leaving the order stuck PENDING.
+        logger.error(f"failed to assign driver for order {event.get('orderId')}: {exc}")
+        await messaging.publish_event(
+            "driver.assignment_failed",
+            {"orderId": event.get("orderId"), "requestId": request_id, "reason": str(exc)},
+            request_id,
+        )
+    finally:
+        db.close()
+
+
+async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+    # Default requeue=False: an exception here drops the message rather
+    # than redelivering it forever. _handle_payment_succeeded already
+    # catches its own failures and publishes driver.assignment_failed
+    # instead of raising, so in practice this only fires for a message
+    # we can't even parse.
+    async with message.process():
+        try:
+            event = json.loads(message.body.decode())
+        except Exception as exc:
+            logger.error(f"failed to parse saga event, dropping: {exc}")
+            return
+
+        request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
+        token = request_id_var.set(request_id)
+        try:
+            if message.routing_key == "payment.succeeded":
+                logger.info(f"received payment.succeeded for order {event.get('orderId')}")
+                await _handle_payment_succeeded(event, request_id)
+            else:
+                logger.warning(f"unhandled saga event routing key: {message.routing_key}")
+        finally:
+            request_id_var.reset(token)
+
+
+async def start_consumer() -> None:
+    try:
+        channel, exchange = await messaging.connect(settings.rabbitmq_url)
+        queue = await channel.declare_queue(QUEUE_NAME, durable=True)
+        await queue.bind(exchange, routing_key="payment.succeeded")
+        await queue.consume(_on_message)
+        logger.info(f"consuming saga events from RabbitMQ, queue={QUEUE_NAME}")
+    except Exception as exc:
+        logger.warning(f"initial RabbitMQ connection failed — saga events will not be consumed until connected: {exc}")

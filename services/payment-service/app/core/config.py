@@ -7,6 +7,11 @@ class Settings(BaseSettings):
 
     database_url: str
 
+    # Saga participant: consumes order.created (charge) and
+    # driver.assignment_failed (compensating refund), publishes
+    # payment.succeeded/failed/refunded.
+    rabbitmq_url: str = "amqp://localhost:5672"
+
     class Config:
         env_file = ".env"
         extra = "ignore"

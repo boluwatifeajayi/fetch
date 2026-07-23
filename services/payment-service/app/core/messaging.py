@@ -1,0 +1,49 @@
+import json
+import logging
+
+import aio_pika
+
+logger = logging.getLogger(__name__)
+
+# Shared by every service in the saga (order, payment, driver-matching,
+# notification) — one topic exchange, routing keys namespaced by
+# aggregate (order.*, payment.*, driver.*).
+EXCHANGE_NAME = "saga-events"
+
+_connection: aio_pika.abc.AbstractRobustConnection | None = None
+_channel: aio_pika.abc.AbstractChannel | None = None
+_exchange: aio_pika.abc.AbstractExchange | None = None
+
+
+async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_pika.abc.AbstractExchange]:
+    """Connects with aio-pika's robust connection, which automatically
+    re-declares exchanges/queues/bindings/consumers after a reconnect —
+    verified empirically before relying on it, since that's not obvious
+    from the docs alone. Returns (channel, exchange) so the caller can
+    declare its own queue/bindings without redeclaring the exchange."""
+    global _connection, _channel, _exchange
+    _connection = await aio_pika.connect_robust(rabbitmq_url)
+    _channel = await _connection.channel()
+    _exchange = await _channel.declare_exchange(EXCHANGE_NAME, aio_pika.ExchangeType.TOPIC, durable=True)
+    logger.info(f"connected to RabbitMQ at {rabbitmq_url}, exchange {EXCHANGE_NAME} ready")
+    return _channel, _exchange
+
+
+async def publish_event(routing_key: str, payload: dict, request_id: str) -> None:
+    """Fire-and-forget by design: never raises, so a RabbitMQ blip can
+    never fail the caller — whether that's an HTTP request or another
+    saga step reacting to an event."""
+    if _exchange is None:
+        logger.warning(f"RabbitMQ not connected, skipping publish of {routing_key}")
+        return
+    try:
+        message = aio_pika.Message(
+            body=json.dumps(payload).encode(),
+            content_type="application/json",
+            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+            headers={"x-request-id": request_id},
+        )
+        await _exchange.publish(message, routing_key=routing_key)
+        logger.info(f"published {routing_key} for order {payload.get('orderId')}")
+    except Exception as exc:
+        logger.warning(f"failed to publish {routing_key}: {exc}")

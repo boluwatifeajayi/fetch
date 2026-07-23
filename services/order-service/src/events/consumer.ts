@@ -1,0 +1,90 @@
+import amqp, { Channel, ConsumeMessage, RecoveringChannelModel } from 'amqplib';
+import { logger } from '../config/logger.js';
+import { EXCHANGE } from './publisher.js';
+import { publishOrderConfirmed, publishOrderCancelled } from './publisher.js';
+import * as orderService from '../services/order.service.js';
+
+const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
+const QUEUE = 'order-service.saga-events';
+
+// order-service is both a publisher (order.created) and, for the saga,
+// a consumer too: it reacts to the two events that end the saga either
+// way — driver.assigned (happy path -> CONFIRMED) and payment.refunded
+// (failure path, after the compensating refund -> CANCELLED).
+async function setupConsumer(model: RecoveringChannelModel): Promise<void> {
+  const channel: Channel = await model.createChannel();
+  await channel.assertExchange(EXCHANGE, 'topic', { durable: true });
+  const { queue } = await channel.assertQueue(QUEUE, { durable: true });
+  await channel.bindQueue(queue, EXCHANGE, 'driver.assigned');
+  await channel.bindQueue(queue, EXCHANGE, 'payment.refunded');
+
+  channel.consume(queue, (msg) => {
+    if (msg) handleMessage(msg, channel);
+  });
+
+  logger.info({ exchange: EXCHANGE, queue }, 'consuming saga events from RabbitMQ');
+}
+
+async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<void> {
+  const routingKey = msg.fields.routingKey;
+  let event: { orderId: string; userId?: string; requestId: string; reason?: string };
+  try {
+    event = JSON.parse(msg.content.toString());
+  } catch (err) {
+    logger.error({ err: (err as Error).message }, 'failed to parse saga event, dropping');
+    channel.nack(msg, false, false);
+    return;
+  }
+
+  const requestId = (msg.properties.headers?.['x-request-id'] as string | undefined) || event.requestId;
+  const log = logger.child({ requestId });
+
+  try {
+    if (routingKey === 'driver.assigned') {
+      log.info({ orderId: event.orderId }, 'driver assigned — confirming order');
+      const order = await orderService.updateOrderStatus(event.orderId, 'CONFIRMED');
+      publishOrderConfirmed({ orderId: order.id, userId: order.userId, requestId });
+    } else if (routingKey === 'payment.refunded') {
+      log.info({ orderId: event.orderId }, 'payment refunded — cancelling order');
+      const order = await orderService.updateOrderStatus(event.orderId, 'CANCELLED');
+      publishOrderCancelled({
+        orderId: order.id,
+        userId: order.userId,
+        requestId,
+        reason: event.reason || 'driver assignment failed, payment refunded',
+      });
+    } else {
+      log.warn({ routingKey }, 'unhandled saga event routing key');
+    }
+    channel.ack(msg);
+  } catch (err) {
+    log.error(
+      { orderId: event.orderId, routingKey, err: (err as Error).message },
+      'failed to process saga event'
+    );
+    channel.nack(msg, false, false);
+  }
+}
+
+export function initConsumer(): void {
+  amqp
+    .connect(RABBITMQ_URL, { recovery: true })
+    .then(async (model) => {
+      await setupConsumer(model);
+      model.on('connect', () => {
+        logger.info('RabbitMQ reconnected, re-establishing saga consumer');
+        setupConsumer(model).catch((err) =>
+          logger.error({ err: (err as Error).message }, 'failed to re-establish saga consumer after reconnect')
+        );
+      });
+      model.on('disconnect', (err: Error) => {
+        logger.warn({ err: err?.message }, 'RabbitMQ disconnected — saga events will queue up until reconnected');
+      });
+    })
+    .catch((err) => {
+      logger.warn(
+        { err: (err as Error).message },
+        'initial RabbitMQ connection failed — saga events will not be consumed until connected'
+      );
+    });
+}

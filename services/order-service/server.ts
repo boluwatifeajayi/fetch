@@ -7,6 +7,7 @@ import app from './src/app.js';
 import { config } from './src/config/index.js';
 import { loadPublicKey } from './src/middleware/auth-middleware.js';
 import { initMessaging } from './src/events/publisher.js';
+import { initConsumer } from './src/events/consumer.js';
 
 const PORT = config.port;
 
@@ -20,6 +21,9 @@ await loadPublicKey();
 // job of creating orders. Connects in the background and reconnects on
 // its own; publishOrderCreated no-ops until it's ready.
 initMessaging();
+// Also not awaited, same reasoning — order-service reacts to the rest of
+// the saga (driver.assigned, payment.refunded) as a background consumer.
+initConsumer();
 
 app.listen(PORT, () => {
   console.log(`[order-service] Server running in ${config.nodeEnv} mode on port ${PORT}`);

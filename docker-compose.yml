@@ -97,11 +97,13 @@ services:
     restart: unless-stopped
     depends_on:
       - postgres
+      - rabbitmq
     environment:
       PORT: 3004
       HOST: 0.0.0.0
       ENV: production
       DATABASE_URL: postgresql+psycopg://driver_user:driver_pass@postgres:5432/driver_db
+      RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3004:3004"
 
@@ -111,11 +113,13 @@ services:
     restart: unless-stopped
     depends_on:
       - postgres
+      - rabbitmq
     environment:
       PORT: 3005
       HOST: 0.0.0.0
       ENV: production
       DATABASE_URL: postgresql+psycopg://payment_user:payment_pass@postgres:5432/payment_db
+      RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3005:3005"
 
