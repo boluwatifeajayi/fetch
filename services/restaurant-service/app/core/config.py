@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     # never calls out to auth-service.
     auth_service_url: str = "http://localhost:3001"
 
+    # Cache-aside read path for restaurant details / menu items.
+    redis_url: str = "redis://localhost:6379/0"
+
     class Config:
         env_file = ".env"
         extra = "ignore"
