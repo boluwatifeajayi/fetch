@@ -9,6 +9,7 @@ import { OrderRepository } from '../repositories/order.repository.js';
 import * as restaurantClient from '../clients/restaurant.client.js';
 import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
 import { assertValidTransition } from './order-status.state-machine.js';
+import { publishOrderCreated } from '../events/publisher.js';
 
 const orderRepository = new OrderRepository();
 
@@ -68,6 +69,18 @@ export async function createOrder(
 
   const order = await orderRepository.create({ userId, restaurantId, totalAmount, items: orderItems });
   log.info({ orderId: order.id, totalAmount: totalAmount.toString() }, 'order created');
+
+  // Notification is explicitly not required for this response — publish
+  // and move on. publishOrderCreated never throws, so a RabbitMQ blip
+  // can't fail an order that's already been committed to order_db.
+  publishOrderCreated({
+    orderId: order.id,
+    userId,
+    restaurantId,
+    totalAmount: totalAmount.toString(),
+    requestId,
+  });
+
   return order;
 }
 

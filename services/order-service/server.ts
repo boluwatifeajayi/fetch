@@ -6,6 +6,7 @@ import 'dotenv/config';
 import app from './src/app.js';
 import { config } from './src/config/index.js';
 import { loadPublicKey } from './src/middleware/auth-middleware.js';
+import { initMessaging } from './src/events/publisher.js';
 
 const PORT = config.port;
 
@@ -13,6 +14,12 @@ const PORT = config.port;
 // fail fast if auth-service isn't reachable, rather than coming up in a
 // half-working state where every authenticated route would 401.
 await loadPublicKey();
+
+// Deliberately not awaited: RabbitMQ is a side effect of order creation
+// (publishing order.created), not a dependency of this service's core
+// job of creating orders. Connects in the background and reconnects on
+// its own; publishOrderCreated no-ops until it's ready.
+initMessaging();
 
 app.listen(PORT, () => {
   console.log(`[order-service] Server running in ${config.nodeEnv} mode on port ${PORT}`);
