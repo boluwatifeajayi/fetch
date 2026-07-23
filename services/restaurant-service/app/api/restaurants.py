@@ -32,7 +32,7 @@ def list_restaurants(
 
 @router.get("/{restaurant_id}", response_model=RestaurantOut)
 def get_restaurant(restaurant_id: uuid.UUID, db: Session = Depends(get_db)):
-    return restaurant_service.get_restaurant(db, restaurant_id)
+    return restaurant_service.get_restaurant_cached(db, restaurant_id)
 
 
 @router.patch("/{restaurant_id}", response_model=RestaurantOut)
@@ -61,4 +61,4 @@ def create_menu_item(
 
 @router.get("/{restaurant_id}/menu-items", response_model=list[MenuItemOut])
 def list_menu_items(restaurant_id: uuid.UUID, db: Session = Depends(get_db)):
-    return menu_item_service.list_menu_items(db, restaurant_id)
+    return menu_item_service.list_menu_items_cached(db, restaurant_id)

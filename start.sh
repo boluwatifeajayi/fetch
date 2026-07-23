@@ -53,8 +53,8 @@ start_python() {
   echo "    $name started (pid $!, log: logs/$name.log)"
 }
 
-echo "==> [1/6] Starting Postgres"
-docker compose -f "$ROOT_DIR/docker-compose.yml" up -d postgres
+echo "==> [1/6] Starting Postgres and Redis"
+docker compose -f "$ROOT_DIR/docker-compose.yml" up -d postgres redis
 for ((i = 1; i <= 30; i++)); do
   if docker exec fetch-postgres pg_isready -U postgres >/dev/null 2>&1; then
     break
@@ -66,6 +66,18 @@ if ! docker exec fetch-postgres pg_isready -U postgres >/dev/null 2>&1; then
   exit 1
 fi
 echo "    Postgres is up"
+
+for ((i = 1; i <= 30; i++)); do
+  if docker exec fetch-redis redis-cli ping >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+if ! docker exec fetch-redis redis-cli ping >/dev/null 2>&1; then
+  echo "    ERROR: Redis never became ready" >&2
+  exit 1
+fi
+echo "    Redis is up"
 
 echo "==> Verifying per-service databases exist"
 # On a fresh volume, the official postgres image restarts itself once

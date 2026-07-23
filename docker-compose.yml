@@ -36,17 +36,26 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
 
+  redis:
+    image: redis:7-alpine
+    container_name: fetch-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
   restaurant-service:
     build: ./services/restaurant-service
     container_name: fetch-restaurant-service
     restart: unless-stopped
     depends_on:
       - postgres
+      - redis
     environment:
       PORT: 3002
       HOST: 0.0.0.0
       ENV: production
       DATABASE_URL: postgresql+psycopg://restaurant_user:restaurant_pass@postgres:5432/restaurant_db
+      REDIS_URL: redis://redis:6379/0
       # auth-service isn't containerized in this compose file yet — update
       # this once it is, so the two can actually reach each other on the
       # docker network by service name instead of localhost.
