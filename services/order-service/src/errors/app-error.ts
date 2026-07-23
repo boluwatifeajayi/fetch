@@ -46,3 +46,13 @@ export class InvalidStatusTransitionError extends AppError {
     super(message, 409);
   }
 }
+
+// The circuit breaker for a downstream service is open — we're deliberately
+// not attempting the network call, not that the call itself failed. Distinct
+// from a generic failure so clients (and dashboards) can tell "degraded but
+// protecting itself" apart from "this one request happened to fail".
+export class ServiceUnavailableError extends AppError {
+  constructor(message = 'A downstream service is temporarily unavailable') {
+    super(message, 503);
+  }
+}
