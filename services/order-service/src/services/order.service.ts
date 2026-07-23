@@ -40,7 +40,7 @@ export async function createOrder(
   const checks = await Promise.all(
     items.map(async (item) => ({
       item,
-      availability: await restaurantClient.getMenuItemAvailability(item.menuItemId, requestId),
+      availability: await restaurantClient.getMenuItemAvailability(item.menuItemId, requestId, log),
     }))
   );
 

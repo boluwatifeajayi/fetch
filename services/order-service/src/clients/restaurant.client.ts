@@ -1,15 +1,16 @@
+import type { Logger } from 'pino';
 import { config } from '../config/index.js';
+import { fetchWithRetry } from '../utils/retry.js';
 
 // Dedicated client module for calls to restaurant-service — the pattern
 // every future inter-service HTTP call should follow, rather than
 // inlining fetch() calls inside order.service.ts.
 //
-// TODO(phase 2): this is the first real inter-service call in the system.
-// Right now, if restaurant-service is down or slow, the whole order fails
-// (see order.service.ts). A production-grade version would add retries
-// with backoff and a circuit breaker so a restaurant-service blip doesn't
-// take down order creation entirely — deliberately out of scope for
-// Phase 1 (HTTP-only, synchronous, no resilience patterns yet).
+// This is the first real inter-service call in the system: a GET, so
+// safe to retry blindly (no risk of double-creating anything). Bounded
+// by a 2s per-attempt timeout and up to 3 retries with exponential
+// backoff (100/200/400ms) — a brief restaurant-service blip or restart
+// no longer fails the whole order.
 
 export interface MenuItemAvailability {
   id: string;
@@ -19,11 +20,13 @@ export interface MenuItemAvailability {
 
 export async function getMenuItemAvailability(
   menuItemId: string,
-  requestId: string
+  requestId: string,
+  log?: Logger
 ): Promise<MenuItemAvailability | null> {
-  const response = await fetch(
+  const response = await fetchWithRetry(
     `${config.restaurantServiceUrl}/menu-items/${menuItemId}/availability`,
-    { headers: { 'X-Request-ID': requestId } }
+    { headers: { 'X-Request-ID': requestId } },
+    { log }
   );
 
   if (response.status === 404) {
