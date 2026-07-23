@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { UnauthorizedError } from '../errors/app-error.js';
+import { fetchWithRetry } from '../utils/retry.js';
+import { logger } from '../config/logger.js';
 
 export interface AuthenticatedUser {
   userId: string;
@@ -22,11 +24,16 @@ let cachedPublicKey: string | null = null;
 // memory. Every request after that verifies JWTs locally against this
 // cached key — no per-request call back to auth-service.
 //
-// TODO(phase 2): retry-with-backoff if auth-service isn't up yet when
-// this service boots. For now we fail fast and crash startup, since a
-// service that can't verify tokens shouldn't come up half-working.
+// Retries with backoff so a container-startup race (this service coming
+// up before auth-service is ready) resolves itself instead of crashing —
+// still fails fast after exhausting retries, since a service that can't
+// verify tokens shouldn't come up half-working.
 export async function loadPublicKey(): Promise<void> {
-  const response = await fetch(`${config.authServiceUrl}/auth/public-key`);
+  const response = await fetchWithRetry(
+    `${config.authServiceUrl}/auth/public-key`,
+    {},
+    { retries: 3, timeoutMs: 2000, baseDelayMs: 200, log: logger }
+  );
   if (!response.ok) {
     throw new Error(
       `Failed to fetch auth-service public key: ${response.status} ${response.statusText}`
