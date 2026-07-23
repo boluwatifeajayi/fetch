@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -6,13 +9,25 @@ from app.api import health, payments
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIdMiddleware
+from app.events.consumer import start_consumer
 
 logger = configure_logging("payment-service")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Not awaited directly — the HTTP API works independently of
+    # RabbitMQ. This runs as a background task so a slow/unavailable
+    # broker never delays server startup.
+    asyncio.create_task(start_consumer())
+    yield
+
 
 app = FastAPI(
     title="Payment Service",
     description="Payment Microservice for Fetch application",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
