@@ -1,64 +1,157 @@
 # Fetch — Food Delivery Platform
 
-A microservices-based food delivery backend, inspired by Deliveroo / DoorDash. Each service is independently deployable, owns its own database, and communicates over HTTP (REST) through an API gateway.
+A microservices-based food delivery backend, inspired by Deliveroo / DoorDash. Each service is independently deployable, owns its own database, and communicates over HTTP (REST) through an API gateway, with a growing set of async, event-driven flows over RabbitMQ.
+
+Started as a straightforward microservices scaffold and has since gone through several deliberate hardening phases: structured observability, timeouts/retries/circuit breakers, Redis caching, async messaging, and a choreographed saga coordinating order → payment → driver assignment across services.
 
 ---
 
 ## Architecture Overview
 
 ```
-                          ┌─────────────────┐
-                          │   API Gateway   │  :3000
-                          └────────┬────────┘
-                                   │
-          ┌────────────────────────┼──────────────────────────┐
-          │                        │                          │
-   ┌──────▼──────┐        ┌────────▼───────┐        ┌────────▼────────┐
-   │ auth-service│        │ order-service  │        │notification-svc │
-   │   :3001     │        │    :3003       │        │     :3006       │
-   │ Node/Express│        │  Node/Express  │        │  Node/Express   │
-   │ TypeScript  │        │  TypeScript    │        │  TypeScript     │
-   └──────┬──────┘        └────────┬───────┘        └────────┬────────┘
-          │                        │                          │
-   ┌──────▼──────┐        ┌────────▼───────┐        ┌────────▼────────┐
-   │  restaurant │        │driver-matching │        │ payment-service │
-   │  service    │        │  service       │        │    :3005        │
-   │   :3002     │        │    :3004       │        │  Python/FastAPI │
-   │Python/FastAPI│       │ Python/FastAPI │        └─────────────────┘
-   └─────────────┘        └────────────────┘
-
-                          ┌─────────────────┐
-                          │   PostgreSQL    │  :5432
-                          │  (shared host)  │
-                          └─────────────────┘
+                                   ┌─────────────────┐
+                                   │   API Gateway   │  :3000
+                                   └────────┬────────┘
+                                            │  HTTP, X-Request-ID generated/forwarded
+          ┌───────────────┬─────────────────┼──────────────────┬──────────────────┐
+          │               │                 │                  │                  │
+   ┌──────▼──────┐ ┌──────▼───────┐ ┌───────▼───────┐  ┌───────▼────────┐ ┌───────▼─────────┐
+   │ auth-service│ │restaurant-svc│ │ order-service │  │driver-matching  │ │payment-service  │
+   │   :3001     │ │   :3002      │ │    :3003      │  │    :3004        │ │    :3005        │
+   │ Node/Express│ │Python/FastAPI│ │ Node/Express  │  │ Python/FastAPI  │ │ Python/FastAPI  │
+   └──────┬──────┘ └──────┬───────┘ └───┬───────┬───┘  └────────┬────────┘ └────────┬────────┘
+          │               │             │       │               │                   │
+          │        ┌──────▼──────┐      │       │   RabbitMQ topic exchange         │
+          │        │Redis (cache)│      │       │      "saga-events"                │
+          │        │  :6379      │      │       │  (see Async Messaging below)      │
+          │        └─────────────┘      │       └───────────────┴───────────────────┘
+          │                             │ retries + circuit breaker
+          │                             │ (order → restaurant only)
+          │                     ┌───────▼────────────┐
+          │                     │ notification-service│  :3006
+          │                     │    Node/Express      │  (also a RabbitMQ consumer)
+          │                     └──────────────────────┘
+          │
+   ┌──────▼──────────────────────────────────────────┐
+   │                    PostgreSQL 16                  │  :5432
+   │   auth_db · restaurant_db · order_db · driver_db  │
+   │              · payment_db (shared host)           │
+   └────────────────────────────────────────────────────┘
 ```
+
+Every service is a saga/messaging participant potential, but only the ones that actually publish or consume today are wired up — see [Async Messaging & the Order Saga](#async-messaging--the-order-saga) below.
 
 ---
 
 ## Services
 
-| Service | Stack | Port | Database |
-|---|---|---|---|
-| `gateway` | Node.js / Express / TS | `3000` | — |
-| `auth-service` | Node.js / Express / TS | `3001` | `auth_db` |
-| `restaurant-service` | Python / FastAPI | `3002` | `restaurant_db` |
-| `order-service` | Node.js / Express / TS | `3003` | `order_db` |
-| `driver-matching-service` | Python / FastAPI | `3004` | `driver_db` |
-| `payment-service` | Python / FastAPI | `3005` | `payment_db` |
-| `notification-service` | Node.js / Express / TS | `3006` | — |
+| Service | Stack | Port | Database | RabbitMQ |
+|---|---|---|---|---|
+| `gateway` | Node.js / Express / TS | `3000` | — | — |
+| `auth-service` | Node.js / Express / TS | `3001` | `auth_db` | — |
+| `restaurant-service` | Python / FastAPI | `3002` | `restaurant_db` | — |
+| `order-service` | Node.js / Express / TS | `3003` | `order_db` | publishes `order.*`, consumes `driver.assigned`, `payment.refunded` |
+| `driver-matching-service` | Python / FastAPI | `3004` | `driver_db` | consumes `payment.succeeded`, publishes `driver.*` |
+| `payment-service` | Python / FastAPI | `3005` | `payment_db` | consumes `order.created`, `driver.assignment_failed`, publishes `payment.*` |
+| `notification-service` | Node.js / Express / TS | `3006` | — | consumes `order.created`, `order.confirmed`, `order.cancelled` |
 
 ### Infrastructure
 
 | Component | Port | Notes |
 |---|---|---|
 | PostgreSQL 16 | `5432` | Shared host, per-service DBs via `init.sql` |
+| Redis 7 | `6379` | Cache-aside for restaurant details / menu items |
+| RabbitMQ 4 (management) | `5672` (AMQP) / `15672` (UI) | Management UI at `http://localhost:15672` (`guest`/`guest`) — watch queues fill and drain live |
+
+> **Known gap:** `auth-service` isn't containerized in `docker-compose.yml` yet — every other service's `AUTH_SERVICE_URL` points at it assuming it's reachable on the docker network, but there's no `auth-service` entry in the compose file. Run it locally alongside `docker compose up` for now (see [Getting Started](#getting-started)), or add the missing service block if you containerize it.
+
+---
+
+## Cross-Cutting Concerns
+
+These four are implemented consistently across every service that needs them — not bolted onto one.
+
+### Observability
+
+Every request gets a UUID request ID (generated at the gateway, or wherever a request first lands if hit directly), forwarded via the `X-Request-ID` header to every downstream HTTP call **and** carried in RabbitMQ message headers — so a single customer request can be traced through the whole saga, sync or async, by grepping one ID.
+
+Every service logs structured JSON instead of `console.log`/print statements:
+```json
+{"service": "order-service", "requestId": "8f72a1f2-...", "level": "info", "message": "order created", "orderId": "..."}
+```
+- **Node** (gateway, auth, order, notification): [Pino](https://github.com/pinojs/pino), with a request-scoped child logger (`req.log`) bound to the current `requestId`.
+- **Python** (restaurant, driver-matching, payment): stdlib `logging` with a custom JSON formatter, backed by a `contextvars.ContextVar` set per-request/per-message so any `logging.getLogger(__name__).info(...)` anywhere in the call stack picks up the right `requestId` automatically.
+
+### Resilience: timeouts, retries, circuit breaker
+
+The one real synchronous inter-service call in the system — **order-service → restaurant-service**, checking menu item availability/price when placing an order — is wrapped in two layers, in this order:
+
+```
+Order Service → Circuit Breaker (opossum) → fetchWithRetry() → Restaurant Service
+```
+
+- **Timeout**: every attempt is bounded by an `AbortController` (Node, `order-service/src/utils/retry.ts`) or `httpx` timeout (Python, `restaurant-service/app/core/retry.py`) — 2 seconds per attempt by default.
+- **Retry with exponential backoff**: up to 3 retries (4 attempts total) on timeout, connection error, or 5xx, with delays doubling — 100ms → 200ms → 400ms. Hand-rolled, not a library (~40 lines each), per a deliberate choice to understand it fully rather than depend on a black box. The same helper also protects the boot-time fetch of auth-service's RS256 public key in `order-service` and `restaurant-service`.
+- **Circuit breaker** ([Opossum](https://github.com/nodeshift/opossum)): sits in front of the retry helper. If restaurant-service keeps failing, the breaker **opens** and every subsequent call fails instantly with a `503 ServiceUnavailableError` — no network attempt at all — instead of every order retrying 3-4 times against a dead service (a self-inflicted "retry storm"). After 30 seconds it goes **half-open**, lets one probe request through, and closes again on success.
+  - Config: `errorThresholdPercentage: 50`, `volumeThreshold: 3`, `resetTimeout: 30000`.
+
+### Caching: Redis, cache-aside
+
+`GET /restaurants/{id}` and `GET /restaurants/{id}/menu-items` — read on every page view, changed rarely — use the textbook **cache-aside** pattern:
+
+```
+Request → Redis → found? → return
+                → miss → Postgres → store in Redis (5 min TTL) → return
+```
+
+Writes (`PATCH /restaurants/{id}`, create/update menu items) invalidate the relevant cache key immediately, so an update is visible right away rather than waiting out the TTL. Deliberately **not** cached: the order-service availability/price check — that must always be live, never minutes-stale.
+
+The cache is treated as a pure optimization, not a dependency: every function in `restaurant-service/app/core/cache.py` fails open (falls back to Postgres, logs a warning) on any Redis error — a Redis outage degrades the service back to "always hits Postgres," it never breaks it.
+
+### Async Messaging & the Order Saga
+
+`order-service`, `payment-service`, `driver-matching-service`, and `notification-service` are wired together over a single durable RabbitMQ topic exchange, **`saga-events`**, using the **Saga pattern — choreography style**: no central orchestrator, each service reacts to the previous step's event and publishes its own next event.
+
+**Node** client: [amqplib](https://github.com/amqp-node/amqplib) v2, using its built-in `{ recovery: true }` auto-reconnect (exponential backoff + jitter).
+**Python** client: [aio-pika](https://github.com/mosquito/aio-pika)'s `connect_robust`, which automatically re-declares exchanges/queues/bindings/consumers after a reconnect.
+Both are "side effect, not a dependency": connecting happens in the background, never blocks server startup, and a broker outage never fails the HTTP request that triggered a publish — it just logs a warning and skips.
+
+**Happy path:**
+```
+order-service     create order (PENDING)   → publish order.created
+payment-service   charge                    → publish payment.succeeded
+driver-matching   assign a driver           → publish driver.assigned
+order-service     mark CONFIRMED            → publish order.confirmed
+```
+
+**Failure path** (e.g. no drivers available):
+```
+driver-matching   assignment fails          → publish driver.assignment_failed
+payment-service   compensating refund       → publish payment.refunded
+order-service     mark CANCELLED            → publish order.cancelled
+```
+
+`notification-service` consumes `order.created`, `order.confirmed`, and `order.cancelled`, so the customer hears about every outcome, not just the initial placement.
+
+| Routing key | Published by | Consumed by |
+|---|---|---|
+| `order.created` | order-service | payment-service, notification-service |
+| `payment.succeeded` | payment-service | driver-matching-service |
+| `payment.failed` | payment-service | *(not currently consumed — reserved)* |
+| `driver.assigned` | driver-matching-service | order-service |
+| `driver.assignment_failed` | driver-matching-service | payment-service |
+| `payment.refunded` | payment-service | order-service |
+| `order.confirmed` | order-service | notification-service |
+| `order.cancelled` | order-service | notification-service |
+
+**Idempotency**: payment-service and driver-matching-service both treat a redelivered `order.created` / `payment.succeeded` as a no-op (existing `ConflictError` guards: "transaction already exists" / "assignment already exists"), not a double-charge or double-assignment. **Known gap**: a redelivered `driver.assignment_failed` could trigger a second refund — no dedup table for that yet.
 
 ---
 
 ## Service Architecture
 
 ### Node.js / Express / TypeScript Services
-(`auth-service`, `order-service`, `notification-service`)
+(`gateway`, `auth-service`, `order-service`, `notification-service`)
 
 ```
 {service}/
@@ -66,11 +159,13 @@ A microservices-based food delivery backend, inspired by Deliveroo / DoorDash. E
 │   ├── routes/         # Route definitions only — no logic
 │   ├── controllers/    # Req/res handling, delegates to services
 │   ├── services/       # Business logic
-│   ├── models/         # DB models (Sequelize / Prisma / raw pg)
-│   ├── middleware/     # Auth checks, error handling, validation
-│   ├── config/         # Env loading, DB connection
-│   └── app.ts          # Express app setup, middleware mounting
-├── server.ts           # Entrypoint — just starts the app
+│   ├── models/         # DB models (Prisma / raw pg)
+│   ├── clients/         # Outbound HTTP clients to other services (retry + circuit breaker live here)
+│   ├── events/          # RabbitMQ publisher/consumer, where applicable
+│   ├── middleware/      # Auth checks, request-id, error handling, validation
+│   ├── config/          # Env loading, DB connection, logger
+│   └── app.ts           # Express app setup, middleware mounting
+├── server.ts            # Entrypoint — starts the app, kicks off messaging (non-blocking)
 ├── Dockerfile
 ├── .env.example
 ├── .gitignore
@@ -85,13 +180,14 @@ A microservices-based food delivery backend, inspired by Deliveroo / DoorDash. E
 ```
 {service}/
 ├── app/
-│   ├── api/            # APIRouters (thin endpoint handlers)
-│   ├── core/           # Config via pydantic BaseSettings
-│   ├── models/         # SQLAlchemy models
-│   ├── schemas/        # Pydantic request/response schemas
-│   ├── services/       # Business logic
-│   ├── db/             # Session / engine setup
-│   └── main.py         # FastAPI() instance, router includes
+│   ├── api/             # APIRouters (thin endpoint handlers)
+│   ├── core/            # Settings, request-id middleware, JSON logging, retry/cache/messaging helpers
+│   ├── models/           # SQLAlchemy models
+│   ├── schemas/          # Pydantic request/response schemas
+│   ├── services/         # Business logic
+│   ├── events/            # aio-pika consumer, where applicable
+│   ├── db/               # Session / engine setup
+│   └── main.py           # FastAPI() instance, lifespan (starts messaging in the background), router includes
 ├── Dockerfile
 ├── .env.example
 ├── .gitignore
@@ -111,33 +207,9 @@ Every service exposes `GET /health`:
 {
   "status": "UP",
   "service": "auth-service",
-  "timestamp": "2026-07-14T16:00:00.000Z",
+  "timestamp": "2026-07-23T16:00:00.000Z",
   "uptime": 42.1
 }
-```
-
----
-
-## Infrastructure
-
-### PostgreSQL
-
-Managed via Docker Compose. On first start, `infra/postgres/init.sql` creates per-service users and databases:
-
-| Database | User |
-|---|---|
-| `auth_db` | `auth_user` |
-| `restaurant_db` | `restaurant_user` |
-| `order_db` | `order_user` |
-| `driver_db` | `driver_user` |
-| `payment_db` | `payment_user` |
-
-```bash
-# Start postgres
-docker compose up -d postgres
-
-# Connect
-docker exec -it fetch-postgres psql -U postgres
 ```
 
 ---
@@ -149,17 +221,29 @@ docker exec -it fetch-postgres psql -U postgres
 - Python 3.11+
 - Docker Desktop
 
-### Run a Node.js service locally
+### One-command local dev (recommended)
+
+From the repo root:
 
 ```bash
-cd services/auth-service   # or order-service / notification-service
+./start.sh
+```
+
+This does the whole sequence for you: starts Postgres/Redis/RabbitMQ via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
+
+Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`).
+
+### Running a single service manually
+
+**Node.js service** (`gateway`, `auth-service`, `order-service`, `notification-service`):
+```bash
+cd services/auth-service   # or order-service / notification-service, or gateway/
 pnpm install
 cp .env.example .env
 pnpm run dev
 ```
 
-### Run a Python service locally
-
+**Python service** (`restaurant-service`, `driver-matching-service`, `payment-service`):
 ```bash
 cd services/restaurant-service   # or driver-matching-service / payment-service
 python3 -m venv .venv && source .venv/bin/activate
@@ -168,11 +252,18 @@ cp .env.example .env
 uvicorn app.main:app --reload --port 3002
 ```
 
-### Start infrastructure
+### Infrastructure only
 
 ```bash
-docker compose up -d postgres
+docker compose up -d postgres redis rabbitmq
 ```
+
+### Full container build
+
+```bash
+docker compose up --build
+```
+(Remember the `auth-service` gap noted above — it isn't in the compose file yet, so run it locally alongside this.)
 
 ---
 
@@ -182,17 +273,18 @@ docker compose up -d postgres
 fetch/
 ├── services/
 │   ├── auth-service/            # Node/TS — :3001
-│   ├── restaurant-service/      # Python/FastAPI — :3002
-│   ├── order-service/           # Node/TS — :3003
-│   ├── driver-matching-service/ # Python/FastAPI — :3004
-│   ├── payment-service/         # Python/FastAPI — :3005
-│   └── notification-service/    # Node/TS — :3006
+│   ├── restaurant-service/      # Python/FastAPI — :3002 (Redis cache-aside)
+│   ├── order-service/           # Node/TS — :3003 (retries, circuit breaker, saga publisher+consumer)
+│   ├── driver-matching-service/ # Python/FastAPI — :3004 (saga consumer+publisher)
+│   ├── payment-service/         # Python/FastAPI — :3005 (saga consumer+publisher)
+│   └── notification-service/    # Node/TS — :3006 (saga consumer)
 ├── gateway/                     # API Gateway — :3000
 ├── infra/
 │   └── postgres/
 │       └── init.sql             # Per-service DB and user setup
 ├── .github/
 │   └── workflows/               # Per-service CI (path-filtered)
-├── docker-compose.yml
+├── docker-compose.yml           # Postgres, Redis, RabbitMQ, and 5 of 6 app services
+├── start.sh                     # One-command local dev bootstrap (see Getting Started)
 └── README.md
 ```
