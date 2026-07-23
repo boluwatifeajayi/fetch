@@ -19,7 +19,6 @@ export interface SafeUser {
   firstName: string;
   lastName: string;
   role: string;
-  x;
   isEmailVerified: boolean;
   createdAt: Date;
   updatedAt: Date;

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Starts the whole Fetch platform for local dev: Postgres, then auth-service
+# (every other service fetches its RS256 public key at boot and fails fast
+# if it can't), then the rest of the backends, then the gateway.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="$ROOT_DIR/logs"
+mkdir -p "$LOG_DIR"
+
+PIDS=()
+
+cleanup() {
+  echo
+  echo "==> Stopping services..."
+  for pid in "${PIDS[@]:-}"; do
+    kill "$pid" >/dev/null 2>&1 || true
+  done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+wait_for_http() {
+  local url="$1" name="$2" tries="${3:-40}"
+  for ((i = 1; i <= tries; i++)); do
+    if curl -sf "$url" >/dev/null 2>&1; then
+      echo "    $name is up ($url)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "    ERROR: $name never became healthy at $url — check $LOG_DIR/${name}.log" >&2
+  exit 1
+}
+
+start_node() {
+  local name="$1" dir="$2"
+  (
+    cd "$dir"
+    exec pnpm run dev
+  ) >>"$LOG_DIR/$name.log" 2>&1 &
+  PIDS+=("$!")
+  echo "    $name started (pid $!, log: logs/$name.log)"
+}
+
+start_python() {
+  local name="$1" dir="$2" port="$3"
+  (
+    cd "$dir"
+    exec .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port "$port" --reload
+  ) >>"$LOG_DIR/$name.log" 2>&1 &
+  PIDS+=("$!")
+  echo "    $name started (pid $!, log: logs/$name.log)"
+}
+
+echo "==> [1/6] Starting Postgres"
+docker compose -f "$ROOT_DIR/docker-compose.yml" up -d postgres
+for ((i = 1; i <= 30; i++)); do
+  if docker exec fetch-postgres pg_isready -U postgres >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+if ! docker exec fetch-postgres pg_isready -U postgres >/dev/null 2>&1; then
+  echo "    ERROR: Postgres never became ready" >&2
+  exit 1
+fi
+echo "    Postgres is up"
+
+echo "==> Verifying per-service databases exist"
+# On a fresh volume, the official postgres image restarts itself once
+# internally right after running init.sql — pg_isready can pass in that
+# brief window before the restart. Retry each check instead of asking once.
+db_exists() {
+  docker exec fetch-postgres psql -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$1'" 2>/dev/null | grep -q 1
+}
+for db in auth_db restaurant_db order_db driver_db payment_db; do
+  ok=0
+  for ((i = 1; i <= 15; i++)); do
+    if db_exists "$db"; then
+      ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ok" = 1 ]; then
+    echo "    [ok] $db"
+  else
+    echo "    [MISSING] $db — check infra/postgres/init.sql ran on a fresh volume" >&2
+  fi
+done
+
+echo "==> [2/6] Starting auth-service (must be up before anything else)"
+cd "$ROOT_DIR/services/auth-service"
+if [ ! -f keys/private.pem ] || [ ! -f keys/public.pem ]; then
+  echo "    generating RS256 key pair"
+  mkdir -p keys
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out keys/private.pem >/dev/null 2>&1
+  openssl rsa -pubout -in keys/private.pem -out keys/public.pem >/dev/null 2>&1
+fi
+echo "    pushing Prisma schema to auth_db"
+pnpm exec prisma db push >>"$LOG_DIR/auth-service.log" 2>&1
+# `db push` syncs the schema but doesn't reliably regenerate the client —
+# tsx watch then fails at runtime with "Cannot find module '.prisma/client/default'".
+pnpm exec prisma generate >>"$LOG_DIR/auth-service.log" 2>&1
+start_node "auth-service" "$ROOT_DIR/services/auth-service"
+wait_for_http "http://localhost:3001/health" "auth-service"
+
+echo "==> [3/6] Pushing order-service Prisma schema to order_db"
+cd "$ROOT_DIR/services/order-service"
+pnpm exec prisma db push >>"$LOG_DIR/order-service.log" 2>&1
+pnpm exec prisma generate >>"$LOG_DIR/order-service.log" 2>&1
+
+echo "==> [4/6] Running Alembic migrations (restaurant, driver-matching, payment)"
+for svc in restaurant-service driver-matching-service payment-service; do
+  (cd "$ROOT_DIR/services/$svc" && .venv/bin/alembic upgrade head) >>"$LOG_DIR/$svc.log" 2>&1
+  echo "    $svc migrated"
+done
+
+echo "==> [5/6] Starting the rest of the backends"
+start_node "order-service" "$ROOT_DIR/services/order-service"
+start_node "notification-service" "$ROOT_DIR/services/notification-service"
+start_python "restaurant-service" "$ROOT_DIR/services/restaurant-service" 3002
+start_python "driver-matching-service" "$ROOT_DIR/services/driver-matching-service" 3004
+start_python "payment-service" "$ROOT_DIR/services/payment-service" 3005
+
+wait_for_http "http://localhost:3002/health" "restaurant-service"
+wait_for_http "http://localhost:3003/health" "order-service"
+wait_for_http "http://localhost:3004/health" "driver-matching-service"
+wait_for_http "http://localhost:3005/health" "payment-service"
+wait_for_http "http://localhost:3006/health" "notification-service"
+
+echo "==> [6/6] Starting gateway"
+start_node "gateway" "$ROOT_DIR/gateway"
+wait_for_http "http://localhost:3000/health" "gateway"
+
+echo
+echo "All services are up. Gateway: http://localhost:3000"
+echo "Logs: $LOG_DIR/<service>.log"
+echo "Press Ctrl+C to stop everything."
+wait
