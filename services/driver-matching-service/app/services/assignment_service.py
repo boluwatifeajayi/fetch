@@ -1,3 +1,5 @@
+import logging
+
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError, NotFoundError
@@ -5,8 +7,15 @@ from app.models.assignment import Assignment
 from app.models.driver import Driver
 from app.schemas.assignment import AssignmentCreate
 
+logger = logging.getLogger(__name__)
+
 
 def create_assignment(db: Session, data: AssignmentCreate) -> Assignment:
+    # If this order arrived via order-service's normal flow, this request
+    # carries the same X-Request-ID as the original "place order" call —
+    # not automatic yet (order-service doesn't call this endpoint itself
+    # in Phase 1), but the plumbing is ready for when it does.
+    logger.info(f"creating driver assignment for order {data.order_id}")
     existing = db.query(Assignment).filter(Assignment.order_id == data.order_id).first()
     if existing is not None:
         raise ConflictError(f"An assignment already exists for order {data.order_id}")
@@ -25,6 +34,7 @@ def create_assignment(db: Session, data: AssignmentCreate) -> Assignment:
     db.add(assignment)
     db.commit()
     db.refresh(assignment)
+    logger.info(f"assignment {assignment.id} created: driver {driver.id} -> order {data.order_id}")
     return assignment
 
 

@@ -18,10 +18,12 @@ export interface MenuItemAvailability {
 }
 
 export async function getMenuItemAvailability(
-  menuItemId: string
+  menuItemId: string,
+  requestId: string
 ): Promise<MenuItemAvailability | null> {
   const response = await fetch(
-    `${config.restaurantServiceUrl}/menu-items/${menuItemId}/availability`
+    `${config.restaurantServiceUrl}/menu-items/${menuItemId}/availability`,
+    { headers: { 'X-Request-ID': requestId } }
   );
 
   if (response.status === 404) {

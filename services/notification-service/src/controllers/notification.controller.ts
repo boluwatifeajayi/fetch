@@ -7,7 +7,7 @@ export const createNotification = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const result = dispatchNotification(req.body);
+    const result = dispatchNotification(req.body, req.log);
     res.status(202).json(result);
   } catch (error) {
     next(error);

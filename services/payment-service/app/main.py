@@ -4,6 +4,10 @@ from fastapi.responses import JSONResponse
 
 from app.api import health, payments
 from app.core.exceptions import AppError
+from app.core.logging import configure_logging
+from app.core.middleware import RequestIdMiddleware
+
+logger = configure_logging("payment-service")
 
 app = FastAPI(
     title="Payment Service",
@@ -18,11 +22,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Starlette wraps middleware in reverse registration order, so the last one
+# added is outermost — RequestIdMiddleware must be added last so the
+# contextvar it sets is visible to everything inside it (CORS included).
+app.add_middleware(RequestIdMiddleware)
 
 
 @app.exception_handler(AppError)
 def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"error": type(exc).__name__, "message": exc.message})
+
+
+# Mirrors the Node services' error-handler fallback: log the full error
+# server-side (requestId comes along automatically via the contextvar),
+# but never leak internals to the client.
+@app.exception_handler(Exception)
+def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    logger.error(f"unhandled error: {exc}", exc_info=True)
+    return JSONResponse(status_code=500, content={"error": "InternalServerError", "message": "Something went wrong"})
 
 
 app.include_router(health.router, prefix="/health", tags=["Health"])

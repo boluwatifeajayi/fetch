@@ -4,6 +4,7 @@
 import pkg from '@prisma/client';
 const { Prisma } = pkg;
 import type { OrderStatus } from '@prisma/client';
+import type { Logger } from 'pino';
 import { OrderRepository } from '../repositories/order.repository.js';
 import * as restaurantClient from '../clients/restaurant.client.js';
 import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
@@ -25,16 +26,21 @@ export interface CreateOrderItemInput {
 export async function createOrder(
   userId: string,
   restaurantId: string,
-  items: CreateOrderItemInput[]
+  items: CreateOrderItemInput[],
+  requestId: string,
+  log: Logger
 ) {
   // The one real inter-service HTTP call in Phase 1. If restaurant-service
   // is unreachable, getMenuItemAvailability rejects and this whole order
   // creation fails — see clients/restaurant.client.ts for why (no
-  // retries/circuit breaker yet, by design, for Phase 1).
+  // retries/circuit breaker yet, by design, for Phase 1). Forwarding
+  // requestId here is what lets this one order-creation trace through
+  // restaurant-service's logs too, not just order-service's.
+  log.info({ restaurantId, itemCount: items.length }, 'checking menu item availability with restaurant-service');
   const checks = await Promise.all(
     items.map(async (item) => ({
       item,
-      availability: await restaurantClient.getMenuItemAvailability(item.menuItemId),
+      availability: await restaurantClient.getMenuItemAvailability(item.menuItemId, requestId),
     }))
   );
 
@@ -60,7 +66,9 @@ export async function createOrder(
     };
   });
 
-  return orderRepository.create({ userId, restaurantId, totalAmount, items: orderItems });
+  const order = await orderRepository.create({ userId, restaurantId, totalAmount, items: orderItems });
+  log.info({ orderId: order.id, totalAmount: totalAmount.toString() }, 'order created');
+  return order;
 }
 
 export async function getOrderById(id: string, requesterId: string) {

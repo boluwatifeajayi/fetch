@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from sqlalchemy.orm import Session
@@ -6,12 +7,15 @@ from app.core.exceptions import NotFoundError
 from app.models.driver import Driver
 from app.schemas.driver import DriverCreate, DriverLocationUpdate
 
+logger = logging.getLogger(__name__)
+
 
 def create_driver(db: Session, data: DriverCreate) -> Driver:
     driver = Driver(**data.model_dump())
     db.add(driver)
     db.commit()
     db.refresh(driver)
+    logger.info(f"driver {driver.id} registered")
     return driver
 
 

@@ -3,6 +3,8 @@
 // delivery tracking, no retry-on-failure yet; add a notifications table
 // (and a real queue/worker, not synchronous HTTP) when that's needed.
 
+import type { Logger } from 'pino';
+
 export type NotificationChannel = 'push' | 'email' | 'sms';
 
 export interface NotificationRequest {
@@ -22,16 +24,16 @@ export interface NotificationResult {
 // provider (SNS, SES, Twilio, etc.) later without touching the
 // controller/routes or dispatchNotification's dispatch logic below.
 
-function sendPush(userId: string, type: string, payload: Record<string, unknown>): void {
-  console.log(`[push] -> user ${userId} | ${type} | ${JSON.stringify(payload)}`);
+function sendPush(userId: string, type: string, payload: Record<string, unknown>, log: Logger): void {
+  log.info({ userId, type, payload }, 'sending notification: push');
 }
 
-function sendEmail(userId: string, type: string, payload: Record<string, unknown>): void {
-  console.log(`[email] -> user ${userId} | ${type} | ${JSON.stringify(payload)}`);
+function sendEmail(userId: string, type: string, payload: Record<string, unknown>, log: Logger): void {
+  log.info({ userId, type, payload }, 'sending notification: email');
 }
 
-function sendSms(userId: string, type: string, payload: Record<string, unknown>): void {
-  console.log(`[sms] -> user ${userId} | ${type} | ${JSON.stringify(payload)}`);
+function sendSms(userId: string, type: string, payload: Record<string, unknown>, log: Logger): void {
+  log.info({ userId, type, payload }, 'sending notification: sms');
 }
 
 const senders: Record<NotificationChannel, typeof sendPush> = {
@@ -40,9 +42,9 @@ const senders: Record<NotificationChannel, typeof sendPush> = {
   sms: sendSms,
 };
 
-export function dispatchNotification(request: NotificationRequest): NotificationResult {
+export function dispatchNotification(request: NotificationRequest, log: Logger): NotificationResult {
   const send = senders[request.channel];
-  send(request.userId, request.type, request.payload);
+  send(request.userId, request.type, request.payload, log);
 
   return {
     channel: request.channel,
