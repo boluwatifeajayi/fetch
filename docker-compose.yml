@@ -43,6 +43,14 @@ services:
     ports:
       - "6379:6379"
 
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: fetch-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"   # AMQP
+      - "15672:15672" # management UI (guest/guest)
+
   restaurant-service:
     build: ./services/restaurant-service
     container_name: fetch-restaurant-service
@@ -70,6 +78,7 @@ services:
     depends_on:
       - postgres
       - restaurant-service
+      - rabbitmq
     environment:
       PORT: 3003
       NODE_ENV: production
@@ -78,6 +87,7 @@ services:
       # note as restaurant-service above.
       AUTH_SERVICE_URL: http://auth-service:3001
       RESTAURANT_SERVICE_URL: http://restaurant-service:3002
+      RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3003:3003"
 
@@ -113,9 +123,12 @@ services:
     build: ./services/notification-service
     container_name: fetch-notification-service
     restart: unless-stopped
+    depends_on:
+      - rabbitmq
     environment:
       PORT: 3006
       NODE_ENV: production
+      RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3006:3006"
 
