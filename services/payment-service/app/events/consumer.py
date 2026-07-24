@@ -2,9 +2,10 @@ import asyncio
 import json
 import logging
 import uuid
+from datetime import datetime, timezone
 
 import aio_pika
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from app.core import messaging
 from app.core.config import settings
@@ -36,12 +37,42 @@ DLQ_NAME = "payment-service.dlq"
 
 # x-delivery-limit counts REDELIVERIES, not total attempts (verified
 # empirically) — a limit of 2 means the original delivery plus 2
-# redeliveries, 3 total attempts, before RabbitMQ dead-letters it.
+# redeliveries, 3 total attempts, before RabbitMQ dead-letters it. This
+# is now purely a safety net for the case _on_message never gets to make
+# its own retry-vs-DLQ decision (e.g. the consumer process crashes
+# mid-message) — the classify-and-route logic below handles the normal
+# failure path.
 MAIN_QUEUE_ARGS = {
     "x-queue-type": "quorum",
     "x-delivery-limit": 2,
     "x-dead-letter-exchange": DLX_EXCHANGE,
 }
+
+# Delay-queue pattern for transient-failure retries: publish to
+# RETRY_EXCHANGE, the message sits in RETRY_QUEUE_NAME until its TTL
+# expires, then RabbitMQ dead-letters it back to the main saga exchange
+# using its original routing key — landing it back on this queue for
+# another attempt. See messaging.declare_retry_infrastructure.
+RETRY_EXCHANGE = "payment-service.retry-exchange"
+RETRY_QUEUE_NAME = "payment-service.retry.30s"
+RETRY_DELAY_MS = 30_000
+
+# How many times a transient failure gets routed to the retry queue
+# before we give up and treat it the same as a permanent failure (DLQ).
+# Without this, a message that always raises something transient-shaped
+# would cycle main-queue -> retry-queue -> main-queue forever.
+MAX_TRANSIENT_RETRIES = 3
+
+# Errors where retrying later has a real chance of succeeding: DB
+# connectivity/timeout issues. Anything not in this list is treated as
+# permanent — a conservative default on purpose, since for a payments
+# system blindly retrying an unrecognized failure is riskier than
+# surfacing it immediately via the DLQ for investigation.
+TRANSIENT_EXCEPTION_TYPES = (OperationalError, DBAPIError, TimeoutError, ConnectionError)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    return isinstance(exc, TRANSIENT_EXCEPTION_TYPES)
 
 
 async def _handle_order_created(event: dict, request_id: str) -> None:
@@ -120,11 +151,11 @@ def _refund_transactionally(event: dict, event_id: str) -> tuple[str, object | N
 
 async def _handle_driver_assignment_failed(event: dict, event_id: str, request_id: str) -> None:
     # Deliberately not caught here: an exception propagates out of this
-    # function, out of _on_message, and out of the `message.process()`
-    # block in _on_message — which is what makes RabbitMQ retry (and,
-    # eventually, dead-letter) rather than ack the message. If the
-    # transaction didn't commit, the message must not be acknowledged, or
-    # a genuine failure would silently lose the refund.
+    # function and out of _on_message's try block, landing in
+    # _handle_processing_failure — which classifies it and decides
+    # retry-queue vs. dead-letter. If the transaction didn't commit, the
+    # message must not be acked here, or a genuine failure would silently
+    # lose the refund.
     outcome, refund = await asyncio.to_thread(_refund_transactionally, event, event_id)
 
     if outcome == "duplicate":
@@ -142,41 +173,86 @@ async def _handle_driver_assignment_failed(event: dict, event_id: str, request_i
     )
 
 
-async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
-    # requeue=True: on failure, RabbitMQ redelivers rather than dropping —
-    # the main queue's x-delivery-limit (MAIN_QUEUE_ARGS) caps how many
-    # times that happens before RabbitMQ automatically routes the message
-    # to the DLX instead. We don't try to tell "this will never work" (a
-    # malformed payload) apart from "this might work next time" (a DB
-    # blip) here — same as many production systems can't reliably tell
-    # those apart either — both just get retried up to the limit and
-    # dead-lettered if they never succeed.
-    async with message.process(requeue=True):
-        # Not wrapped in its own try/except anymore: a message this
-        # service can't even parse should retry-then-dead-letter same as
-        # any other processing failure, not vanish silently on the first
-        # attempt.
-        event = json.loads(message.body.decode())
+async def _handle_processing_failure(
+    message: aio_pika.abc.AbstractIncomingMessage, event: dict, event_id: str, request_id: str, exc: Exception
+) -> None:
+    """Decides what happens to a message whose processing just raised:
+    route it to the retry queue (transient, budget remaining), or nack
+    it without requeue so the main queue's own dead-letter-exchange
+    sends it straight to the DLQ (permanent, or a transient error that's
+    exhausted its retries)."""
+    if _is_transient(exc):
+        retry_meta = event.get("_retry", {})
+        retry_count = retry_meta.get("retryCount", 0) + 1
+        if retry_count <= MAX_TRANSIENT_RETRIES:
+            first_seen_at = retry_meta.get("firstSeenAt") or datetime.now(timezone.utc).isoformat()
+            retry_payload = {
+                **event,
+                "_retry": {"retryCount": retry_count, "firstSeenAt": first_seen_at, "lastError": str(exc)},
+            }
+            try:
+                await messaging.publish_to_retry(message.routing_key, retry_payload, request_id)
+            except Exception as publish_exc:
+                # Couldn't hand off to the retry queue — fall back to an
+                # immediate requeue on the main queue rather than lose
+                # the message. Not the 30s delay we wanted, but still
+                # bounded by the main queue's own x-delivery-limit.
+                logger.error(
+                    f"failed to route event {event_id} to retry queue ({publish_exc}), "
+                    f"falling back to immediate requeue"
+                )
+                await message.nack(requeue=True)
+                return
+            logger.warning(
+                f"transient failure processing event {event_id} (attempt {retry_count}/{MAX_TRANSIENT_RETRIES}): "
+                f"{exc} -> routed to retry queue for {RETRY_DELAY_MS // 1000}s"
+            )
+            # We've taken ownership of retrying it ourselves; remove the
+            # original from the main queue so it isn't ALSO redelivered
+            # by the quorum queue's own mechanism.
+            await message.ack()
+            return
+        logger.error(
+            f"event {event_id} exhausted {MAX_TRANSIENT_RETRIES} transient retries ({exc}) — dead-lettering"
+        )
+    else:
+        logger.error(f"permanent failure processing event {event_id}: {exc} — dead-lettering")
 
-        request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
-        # Every event carries a publisher-assigned eventId; fall back to a
-        # fresh one only for a message that somehow arrived without one
-        # (shouldn't happen — every publisher in this system sets it —
-        # but a fallback here means a missing eventId can never crash
-        # processing, only skip deduplication for that one message).
-        event_id = event.get("eventId") or str(uuid.uuid4())
-        token = request_id_var.set(request_id)
-        try:
-            if message.routing_key == "order.created":
-                logger.info(f"received order.created for order {event.get('orderId')} (event {event_id})")
-                await _handle_order_created(event, request_id)
-            elif message.routing_key == "driver.assignment_failed":
-                logger.info(f"received driver.assignment_failed for order {event.get('orderId')} (event {event_id})")
-                await _handle_driver_assignment_failed(event, event_id, request_id)
-            else:
-                logger.warning(f"unhandled saga event routing key: {message.routing_key}")
-        finally:
-            request_id_var.reset(token)
+    await message.nack(requeue=False)
+
+
+async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+    try:
+        event = json.loads(message.body.decode())
+    except Exception as exc:
+        # Can't even extract an eventId to log meaningfully — always
+        # permanent, no point retrying bytes that will never parse.
+        logger.error(f"failed to parse saga event, dead-lettering: {exc}")
+        await message.nack(requeue=False)
+        return
+
+    request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
+    # Every event carries a publisher-assigned eventId; fall back to a
+    # fresh one only for a message that somehow arrived without one
+    # (shouldn't happen — every publisher in this system sets it — but a
+    # fallback here means a missing eventId can never crash processing,
+    # only skip deduplication for that one message).
+    event_id = event.get("eventId") or str(uuid.uuid4())
+    token = request_id_var.set(request_id)
+    try:
+        if message.routing_key == "order.created":
+            logger.info(f"received order.created for order {event.get('orderId')} (event {event_id})")
+            await _handle_order_created(event, request_id)
+        elif message.routing_key == "driver.assignment_failed":
+            logger.info(f"received driver.assignment_failed for order {event.get('orderId')} (event {event_id})")
+            await _handle_driver_assignment_failed(event, event_id, request_id)
+        else:
+            logger.warning(f"unhandled saga event routing key: {message.routing_key}")
+        await message.ack()
+    except Exception as exc:
+        await _handle_processing_failure(message, event, event_id, request_id, exc)
+    finally:
+        request_id_var.reset(token)
 
 
 async def _on_dlq_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
@@ -197,17 +273,27 @@ async def _on_dlq_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
         try:
             # x-death is populated automatically by RabbitMQ every time a
             # message is dead-lettered: how many times, from which queue,
-            # and why (here, always "delivery_limit" — the only dead-letter
-            # trigger this queue is configured for; no TTL, no explicit
-            # queue-length limit).
+            # and why. "rejected" means the consumer explicitly nacked it
+            # (a permanent failure, or a transient one that ran out of
+            # retries); "delivery_limit" means it never even got a
+            # classification decision — the quorum queue's own safety net
+            # kicked in first (e.g. the consumer crashed mid-message).
             death = (message.headers or {}).get("x-death", [])
             last_death = death[0] if death else {}
+            retry_info = event.get("_retry")
+            retry_summary = (
+                f" retryCount={retry_info['retryCount']} firstSeenAt={retry_info['firstSeenAt']} "
+                f"lastError={retry_info['lastError']}"
+                if retry_info
+                else ""
+            )
             logger.error(
                 f"DEAD-LETTERED event: routingKey={message.routing_key} "
                 f"eventId={event.get('eventId', 'unknown')} orderId={event.get('orderId', 'unknown')} "
                 f"deliveryAttempts={last_death.get('count', 'unknown')} "
                 f"reason={last_death.get('reason', 'unknown')} "
-                f"sourceQueue={last_death.get('queue', 'unknown')} "
+                f"sourceQueue={last_death.get('queue', 'unknown')}"
+                f"{retry_summary} "
                 f"payload={event}"
             )
         finally:
@@ -223,6 +309,8 @@ async def start_consumer() -> None:
         await queue.bind(exchange, routing_key="driver.assignment_failed")
         await queue.consume(_on_message)
         logger.info(f"consuming saga events from RabbitMQ, queue={QUEUE_NAME}")
+
+        await messaging.declare_retry_infrastructure(channel, RETRY_EXCHANGE, RETRY_QUEUE_NAME, RETRY_DELAY_MS)
 
         dlx = await channel.declare_exchange(DLX_EXCHANGE, aio_pika.ExchangeType.FANOUT, durable=True)
         dlq = await channel.declare_queue(DLQ_NAME, durable=True)

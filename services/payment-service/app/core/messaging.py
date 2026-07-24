@@ -14,6 +14,7 @@ EXCHANGE_NAME = "saga-events"
 _connection: aio_pika.abc.AbstractRobustConnection | None = None
 _channel: aio_pika.abc.AbstractChannel | None = None
 _exchange: aio_pika.abc.AbstractExchange | None = None
+_retry_exchange: aio_pika.abc.AbstractExchange | None = None
 
 
 async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_pika.abc.AbstractExchange]:
@@ -28,6 +29,56 @@ async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_
     _exchange = await _channel.declare_exchange(EXCHANGE_NAME, aio_pika.ExchangeType.TOPIC, durable=True)
     logger.info(f"connected to RabbitMQ at {rabbitmq_url}, exchange {EXCHANGE_NAME} ready")
     return _channel, _exchange
+
+
+async def declare_retry_infrastructure(
+    channel: aio_pika.abc.AbstractChannel, retry_exchange_name: str, retry_queue_name: str, ttl_ms: int
+) -> None:
+    """Sets up the delay-queue pattern used for transient-failure retries:
+    a topic exchange + one TTL queue whose dead-letter-exchange points
+    back at the main saga exchange.
+
+    Deliberately publishing to (and binding this queue on) a SEPARATE
+    exchange from the main saga-events exchange, using the event's
+    original routing key both times — verified empirically that RabbitMQ
+    preserves that routing key through the TTL-expiry dead-letter hop
+    with no x-dead-letter-routing-key override needed, so the message
+    lands back on the correct main queue automatically once its delay is
+    up. No consumer ever reads from this queue directly; the TTL expiring
+    *is* the mechanism.
+    """
+    global _retry_exchange
+    _retry_exchange = await channel.declare_exchange(retry_exchange_name, aio_pika.ExchangeType.TOPIC, durable=True)
+    retry_queue = await channel.declare_queue(
+        retry_queue_name,
+        durable=True,
+        arguments={
+            "x-message-ttl": ttl_ms,
+            "x-dead-letter-exchange": EXCHANGE_NAME,
+        },
+    )
+    await retry_queue.bind(_retry_exchange, routing_key="#")
+    logger.info(f"retry queue {retry_queue_name} ready ({ttl_ms}ms delay -> back to {EXCHANGE_NAME})")
+
+
+async def publish_to_retry(routing_key: str, payload: dict, request_id: str) -> None:
+    """Routes an event to the retry queue to be redelivered after its
+    TTL. Unlike publish_event, does NOT mint a fresh eventId — a retry is
+    the same logical event delayed, not a new one, so the eventId (and
+    therefore the idempotency check downstream) stays identical across
+    retries. Raises rather than failing open: the caller has an
+    in-flight message it needs to either hand off here or fall back to
+    a different recovery path for, so it needs to know if this failed.
+    """
+    if _retry_exchange is None:
+        raise RuntimeError("retry exchange not connected")
+    message = aio_pika.Message(
+        body=json.dumps(payload).encode(),
+        content_type="application/json",
+        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        headers={"x-request-id": request_id},
+    )
+    await _retry_exchange.publish(message, routing_key=routing_key)
 
 
 async def publish_event(routing_key: str, payload: dict, request_id: str) -> None:
