@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
 import { logger } from '../config/logger.js';
 
@@ -55,20 +56,30 @@ export function initMessaging(): void {
 // fail the caller (whether that's order creation itself, or a saga step
 // reacting to another service's event). Every publish***  function below
 // is a thin, typed wrapper around this.
+//
+// Every event gets a fresh, globally unique eventId — distinct from
+// requestId (which identifies the customer request that *caused* this
+// event, and can span several events). eventId is what a consumer checks
+// against its own processed_events table to tell "genuinely new event"
+// apart from "RabbitMQ redelivered this because my ack didn't land" —
+// at-least-once delivery means the same eventId can legitimately arrive
+// more than once.
 function publish(routingKey: string, orderId: string, payload: object, requestId: string): void {
+  const eventId = randomUUID();
   if (!channel) {
-    logger.warn({ routingKey, orderId }, 'RabbitMQ not connected, skipping publish');
+    logger.warn({ routingKey, orderId, eventId }, 'RabbitMQ not connected, skipping publish');
     return;
   }
   try {
-    channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(payload)), {
+    const body = { ...payload, eventId };
+    channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(body)), {
       contentType: 'application/json',
       persistent: true,
       headers: { 'x-request-id': requestId },
     });
-    logger.info({ routingKey, orderId, requestId }, `published ${routingKey}`);
+    logger.info({ routingKey, orderId, eventId, requestId }, `published ${routingKey}`);
   } catch (err) {
-    logger.warn({ routingKey, orderId, err: (err as Error).message }, `failed to publish ${routingKey}`);
+    logger.warn({ routingKey, orderId, eventId, err: (err as Error).message }, `failed to publish ${routingKey}`);
   }
 }
 

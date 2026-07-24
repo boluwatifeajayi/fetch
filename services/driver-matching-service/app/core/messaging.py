@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 
 import aio_pika
 
@@ -32,18 +33,29 @@ async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_
 async def publish_event(routing_key: str, payload: dict, request_id: str) -> None:
     """Fire-and-forget by design: never raises, so a RabbitMQ blip can
     never fail the caller — whether that's an HTTP request or another
-    saga step reacting to an event."""
+    saga step reacting to an event.
+
+    Every event gets a fresh, globally unique eventId — distinct from
+    requestId (which identifies the customer request that *caused* this
+    event, and can span several events). eventId is what a consumer
+    checks against its own processed_events table to tell "genuinely new
+    event" apart from "RabbitMQ redelivered this because my ack didn't
+    land" — at-least-once delivery means the same eventId can legitimately
+    arrive more than once.
+    """
+    event_id = str(uuid.uuid4())
     if _exchange is None:
-        logger.warning(f"RabbitMQ not connected, skipping publish of {routing_key}")
+        logger.warning(f"RabbitMQ not connected, skipping publish of {routing_key} (eventId={event_id})")
         return
     try:
+        body = {**payload, "eventId": event_id}
         message = aio_pika.Message(
-            body=json.dumps(payload).encode(),
+            body=json.dumps(body).encode(),
             content_type="application/json",
             delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
             headers={"x-request-id": request_id},
         )
         await _exchange.publish(message, routing_key=routing_key)
-        logger.info(f"published {routing_key} for order {payload.get('orderId')}")
+        logger.info(f"published {routing_key} for order {payload.get('orderId')} (eventId={event_id})")
     except Exception as exc:
-        logger.warning(f"failed to publish {routing_key}: {exc}")
+        logger.warning(f"failed to publish {routing_key} (eventId={event_id}): {exc}")

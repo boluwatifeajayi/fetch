@@ -56,11 +56,13 @@ def get_transaction(db: Session, transaction_id: uuid.UUID) -> Transaction:
     return transaction
 
 
-def create_refund(db: Session, transaction_id: uuid.UUID, data: RefundCreate) -> Refund:
-    transaction = get_transaction(db, transaction_id)
-
+def stage_refund(db: Session, transaction: Transaction, data: RefundCreate) -> Refund:
+    """Builds and stages a Refund row (via db.add) without committing.
+    Exists so a caller that needs transactional control — e.g. the saga
+    consumer, which must commit the refund and its idempotency record
+    together in one atomic transaction — can compose this with other
+    work instead of getting an implicit commit partway through."""
     result = stripe_client.create_refund(transaction.stripe_payment_intent_id, float(data.amount))
-
     refund = Refund(
         transaction_id=transaction.id,
         amount=data.amount,
@@ -68,6 +70,12 @@ def create_refund(db: Session, transaction_id: uuid.UUID, data: RefundCreate) ->
         status=result["status"],
     )
     db.add(refund)
+    return refund
+
+
+def create_refund(db: Session, transaction_id: uuid.UUID, data: RefundCreate) -> Refund:
+    transaction = get_transaction(db, transaction_id)
+    refund = stage_refund(db, transaction, data)
     db.commit()
     db.refresh(refund)
     logger.info(f"refund {refund.id} created for transaction {transaction.id}: {refund.status}")
