@@ -7,10 +7,18 @@ from datetime import datetime, timezone
 import aio_pika
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
-from app.core import messaging
+from app.core import messaging, poison_metrics
 from app.core.config import settings
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.logging import request_id_var
+from app.core.poison import (
+    BusinessValidationError,
+    MalformedPayloadError,
+    PoisonCategory,
+    PoisonMessageError,
+    SchemaViolationError,
+    UnknownEventTypeError,
+)
 from app.db.session import SessionLocal
 from app.models.processed_event import ProcessedEvent
 from app.schemas.refund import RefundCreate
@@ -22,26 +30,24 @@ logger = logging.getLogger(__name__)
 QUEUE_NAME = "payment-service.saga-events"
 
 # Dead-letter infrastructure. A message that keeps failing no longer
-# vanishes silently (the old behavior: requeue=False on the first
-# exception, dropped forever) or gets stuck retrying the main queue
-# forever — after MAIN_QUEUE_ARGS' delivery limit is exceeded, RabbitMQ
+# vanishes silently or gets stuck retrying the main queue forever —
+# after MAIN_QUEUE_ARGS' delivery limit is exceeded, RabbitMQ
 # automatically routes it here instead, isolating it for inspection
-# while normal processing continues unaffected.
+# while normal processing continues unaffected. That auto-routing is
+# now purely a safety net for when _on_message never gets to make its
+# own classification decision (e.g. the consumer crashes mid-message);
+# the normal path publishes here explicitly — see _send_to_dlq.
 #
 # Fanout, not topic: there's exactly one DLQ and we want every
 # dead-lettered message in it regardless of which routing key it
-# originally had (the original routing key is preserved anyway, in the
-# x-death header, since x-dead-letter-routing-key is left unset below).
+# originally had (the original routing key is preserved in the message
+# itself — see _send_to_dlq — since x-dead-letter-routing-key is unset).
 DLX_EXCHANGE = "payment-service.dlx"
 DLQ_NAME = "payment-service.dlq"
 
 # x-delivery-limit counts REDELIVERIES, not total attempts (verified
 # empirically) — a limit of 2 means the original delivery plus 2
-# redeliveries, 3 total attempts, before RabbitMQ dead-letters it. This
-# is now purely a safety net for the case _on_message never gets to make
-# its own retry-vs-DLQ decision (e.g. the consumer process crashes
-# mid-message) — the classify-and-route logic below handles the normal
-# failure path.
+# redeliveries, 3 total attempts, before RabbitMQ dead-letters it.
 MAIN_QUEUE_ARGS = {
     "x-queue-type": "quorum",
     "x-delivery-limit": 2,
@@ -64,11 +70,17 @@ RETRY_DELAY_MS = 30_000
 MAX_TRANSIENT_RETRIES = 3
 
 # Errors where retrying later has a real chance of succeeding: DB
-# connectivity/timeout issues. Anything not in this list is treated as
-# permanent — a conservative default on purpose, since for a payments
-# system blindly retrying an unrecognized failure is riskier than
-# surfacing it immediately via the DLQ for investigation.
+# connectivity/timeout issues. Anything not in this list — including
+# every PoisonMessageError subclass — is treated as permanent. A
+# conservative default on purpose: for a payments system, blindly
+# retrying an unrecognized failure is riskier than surfacing it
+# immediately via the DLQ for investigation.
 TRANSIENT_EXCEPTION_TYPES = (OperationalError, DBAPIError, TimeoutError, ConnectionError)
+
+# Set once in start_consumer(); used by _send_to_dlq to publish
+# diagnostics-carrying messages directly rather than relying on
+# RabbitMQ's implicit nack-triggered dead-lettering.
+_dlx_exchange: aio_pika.abc.AbstractExchange | None = None
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -78,7 +90,27 @@ def _is_transient(exc: BaseException) -> bool:
 async def _handle_order_created(event: dict, request_id: str) -> None:
     db = SessionLocal()
     try:
-        data = TransactionCreate(order_id=event["orderId"], amount=event["totalAmount"])
+        try:
+            order_id = event["orderId"]
+            total_amount = event["totalAmount"]
+        except KeyError as exc:
+            raise SchemaViolationError(f"order.created missing required field: {exc}") from exc
+
+        try:
+            data = TransactionCreate(order_id=order_id, amount=total_amount)
+        except ValueError as exc:
+            # Pydantic's ValidationError is a ValueError subclass — a
+            # field was present but the wrong shape (e.g. totalAmount
+            # isn't a valid decimal).
+            raise SchemaViolationError(f"order.created has an invalid field: {exc}") from exc
+
+        if data.amount <= 0:
+            # Structurally fine, semantically not: a real business rule,
+            # not a shape problem. This is what actually exercises
+            # BusinessValidationFailure — everything else in this
+            # handler is a shape/type concern.
+            raise BusinessValidationError(f"transaction amount must be positive, got {data.amount}")
+
         try:
             # payment_service.* is sync SQLAlchemy — run off the event loop
             # so one slow DB call can't stall every other message/request
@@ -87,24 +119,25 @@ async def _handle_order_created(event: dict, request_id: str) -> None:
         except ConflictError:
             # Redelivered message for an order we've already charged —
             # idempotent no-op, not a failure.
-            logger.info(f"order {event['orderId']} already has a transaction, skipping (idempotent)")
+            logger.info(f"order {order_id} already has a transaction, skipping (idempotent)")
             return
         await messaging.publish_event(
             "payment.succeeded",
             {
-                "orderId": event["orderId"],
+                "orderId": order_id,
                 "userId": event.get("userId"),
                 "restaurantId": event.get("restaurantId"),
-                "totalAmount": event["totalAmount"],
+                "totalAmount": total_amount,
                 "transactionId": str(transaction.id),
                 "requestId": request_id,
             },
             request_id,
         )
-        # Anything else (a malformed payload, a DB error, ...) is left to
-        # propagate — see _on_message. Publishing payment.failed here
-        # unconditionally, on the very first attempt, would declare the
-        # charge dead before the configured retries even ran.
+        # Anything else (a DB error, ...) is left to propagate — see
+        # _on_message / _handle_processing_failure. Publishing
+        # payment.failed here unconditionally, on the very first
+        # attempt, would declare the charge dead before the configured
+        # retries even ran.
     finally:
         db.close()
 
@@ -122,7 +155,11 @@ def _refund_transactionally(event: dict, event_id: str) -> tuple[str, object | N
         if db.get(ProcessedEvent, event_id) is not None:
             return "duplicate", None
 
-        order_id = event["orderId"]
+        try:
+            order_id = event["orderId"]
+        except KeyError as exc:
+            raise SchemaViolationError(f"driver.assignment_failed missing required field: {exc}") from exc
+
         try:
             transaction = payment_service.get_transaction_for_order(db, order_id)
         except NotFoundError:
@@ -142,6 +179,9 @@ def _refund_transactionally(event: dict, event_id: str) -> tuple[str, object | N
         # time instead of the check above.
         db.rollback()
         return "duplicate", None
+    except PoisonMessageError:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise
@@ -173,14 +213,65 @@ async def _handle_driver_assignment_failed(event: dict, event_id: str, request_i
     )
 
 
+async def _send_to_dlq(
+    original_routing_key: str, event: dict, event_id: str, category: PoisonCategory, reason: str
+) -> None:
+    """Publishes an enriched, diagnostics-carrying copy of the event
+    straight to the dead-letter exchange, instead of relying on
+    RabbitMQ's implicit nack-triggered dead-lettering — that path only
+    gives a consumer x-death's bare metadata (a count and a generic
+    reason string). Publishing it ourselves means the DLQ consumer gets
+    the full incident report: category, human-readable reason, producer,
+    schema version, and retry history, not just "it got rejected".
+    """
+    retry_meta = event.get("_retry", {})
+    delivery_attempts = retry_meta.get("retryCount", 0) + 1
+    now = datetime.now(timezone.utc).isoformat()
+    first_seen_at = retry_meta.get("firstSeenAt") or now
+
+    diagnostics = {
+        "eventId": event_id,
+        "eventType": original_routing_key,
+        "producer": event.get("producer", "unknown"),
+        "schemaVersion": event.get("schemaVersion", "unknown"),
+        "failureCategory": category.value,
+        "failureReason": reason,
+        "deliveryAttempts": delivery_attempts,
+        "firstSeenAt": first_seen_at,
+        "failedAt": now,
+    }
+
+    if _dlx_exchange is None:
+        logger.error(
+            f"DLX not connected — event {event_id} could not be persisted to the DLQ. "
+            f"diagnostics={json.dumps(diagnostics)} payload={event}"
+        )
+        return
+
+    enriched = {**event, "_poison": diagnostics}
+    message = aio_pika.Message(
+        body=json.dumps(enriched).encode(),
+        content_type="application/json",
+        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        headers={"x-request-id": event.get("requestId", "unknown")},
+    )
+    await _dlx_exchange.publish(message, routing_key=original_routing_key)
+
+
 async def _handle_processing_failure(
     message: aio_pika.abc.AbstractIncomingMessage, event: dict, event_id: str, request_id: str, exc: Exception
 ) -> None:
     """Decides what happens to a message whose processing just raised:
-    route it to the retry queue (transient, budget remaining), or nack
-    it without requeue so the main queue's own dead-letter-exchange
-    sends it straight to the DLQ (permanent, or a transient error that's
-    exhausted its retries)."""
+    route it to the retry queue (transient, budget remaining), or send
+    it to the DLQ with full diagnostics (a PoisonMessageError, an
+    unclassified exception, or a transient error that's exhausted its
+    retries)."""
+    if isinstance(exc, PoisonMessageError):
+        logger.error(f"poison message ({exc.category.value}) for event {event_id}: {exc}")
+        await _send_to_dlq(message.routing_key, event, event_id, exc.category, str(exc))
+        await message.ack()
+        return
+
     if _is_transient(exc):
         retry_meta = event.get("_retry", {})
         retry_count = retry_meta.get("retryCount", 0) + 1
@@ -212,34 +303,40 @@ async def _handle_processing_failure(
             # by the quorum queue's own mechanism.
             await message.ack()
             return
-        logger.error(
-            f"event {event_id} exhausted {MAX_TRANSIENT_RETRIES} transient retries ({exc}) — dead-lettering"
-        )
-    else:
-        logger.error(f"permanent failure processing event {event_id}: {exc} — dead-lettering")
 
-    await message.nack(requeue=False)
+        reason = f"exhausted {MAX_TRANSIENT_RETRIES} transient retries: {exc}"
+        logger.error(f"event {event_id} {reason} — dead-lettering")
+        await _send_to_dlq(message.routing_key, event, event_id, PoisonCategory.UNEXPECTED_PROCESSING_ERROR, reason)
+        await message.ack()
+        return
+
+    # Unclassified/unexpected exception — not one of our named poison
+    # categories, and not a recognized transient type either.
+    logger.error(f"unexpected failure processing event {event_id}: {exc} — dead-lettering")
+    await _send_to_dlq(message.routing_key, event, event_id, PoisonCategory.UNEXPECTED_PROCESSING_ERROR, str(exc))
+    await message.ack()
 
 
 async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+    event: dict = {}
+    event_id = "unknown"
+    request_id = "unknown"
+    token = None
     try:
-        event = json.loads(message.body.decode())
-    except Exception as exc:
-        # Can't even extract an eventId to log meaningfully — always
-        # permanent, no point retrying bytes that will never parse.
-        logger.error(f"failed to parse saga event, dead-lettering: {exc}")
-        await message.nack(requeue=False)
-        return
+        try:
+            event = json.loads(message.body.decode())
+        except Exception as exc:
+            raise MalformedPayloadError(f"could not parse message body as JSON: {exc}") from exc
 
-    request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
-    # Every event carries a publisher-assigned eventId; fall back to a
-    # fresh one only for a message that somehow arrived without one
-    # (shouldn't happen — every publisher in this system sets it — but a
-    # fallback here means a missing eventId can never crash processing,
-    # only skip deduplication for that one message).
-    event_id = event.get("eventId") or str(uuid.uuid4())
-    token = request_id_var.set(request_id)
-    try:
+        request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
+        # Every event carries a publisher-assigned eventId; fall back to a
+        # fresh one only for a message that somehow arrived without one
+        # (shouldn't happen — every publisher in this system sets it — but
+        # a fallback here means a missing eventId can never crash
+        # processing, only skip deduplication for that one message).
+        event_id = event.get("eventId") or str(uuid.uuid4())
+        token = request_id_var.set(request_id)
+
         if message.routing_key == "order.created":
             logger.info(f"received order.created for order {event.get('orderId')} (event {event_id})")
             await _handle_order_created(event, request_id)
@@ -247,12 +344,14 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
             logger.info(f"received driver.assignment_failed for order {event.get('orderId')} (event {event_id})")
             await _handle_driver_assignment_failed(event, event_id, request_id)
         else:
-            logger.warning(f"unhandled saga event routing key: {message.routing_key}")
+            raise UnknownEventTypeError(f"no handler registered for routing key '{message.routing_key}'")
+
         await message.ack()
     except Exception as exc:
         await _handle_processing_failure(message, event, event_id, request_id, exc)
     finally:
-        request_id_var.reset(token)
+        if token is not None:
+            request_id_var.reset(token)
 
 
 async def _on_dlq_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
@@ -271,36 +370,44 @@ async def _on_dlq_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
         request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
         token = request_id_var.set(request_id)
         try:
-            # x-death is populated automatically by RabbitMQ every time a
-            # message is dead-lettered: how many times, from which queue,
-            # and why. "rejected" means the consumer explicitly nacked it
-            # (a permanent failure, or a transient one that ran out of
-            # retries); "delivery_limit" means it never even got a
-            # classification decision — the quorum queue's own safety net
-            # kicked in first (e.g. the consumer crashed mid-message).
-            death = (message.headers or {}).get("x-death", [])
-            last_death = death[0] if death else {}
-            retry_info = event.get("_retry")
-            retry_summary = (
-                f" retryCount={retry_info['retryCount']} firstSeenAt={retry_info['firstSeenAt']} "
-                f"lastError={retry_info['lastError']}"
-                if retry_info
-                else ""
-            )
-            logger.error(
-                f"DEAD-LETTERED event: routingKey={message.routing_key} "
-                f"eventId={event.get('eventId', 'unknown')} orderId={event.get('orderId', 'unknown')} "
-                f"deliveryAttempts={last_death.get('count', 'unknown')} "
-                f"reason={last_death.get('reason', 'unknown')} "
-                f"sourceQueue={last_death.get('queue', 'unknown')}"
-                f"{retry_summary} "
-                f"payload={event}"
-            )
+            poison_info = event.get("_poison")
+            if poison_info:
+                # Rich path: _send_to_dlq already classified and attached
+                # full diagnostics before publishing this here.
+                incident = poison_info
+            else:
+                # Safety-net path: RabbitMQ's own x-delivery-limit
+                # dead-lettered this before our code ever got a chance to
+                # classify it (e.g. the consumer crashed mid-message).
+                # x-death is populated automatically by RabbitMQ every
+                # time a message is dead-lettered: how many times, from
+                # which queue, and why.
+                death = (message.headers or {}).get("x-death", [])
+                last_death = death[0] if death else {}
+                now = datetime.now(timezone.utc).isoformat()
+                incident = {
+                    "eventId": event.get("eventId", "unknown"),
+                    "eventType": message.routing_key,
+                    "producer": event.get("producer", "unknown"),
+                    "schemaVersion": event.get("schemaVersion", "unknown"),
+                    "failureCategory": PoisonCategory.UNEXPECTED_PROCESSING_ERROR.value,
+                    "failureReason": (
+                        f"dead-lettered by RabbitMQ's delivery limit (reason="
+                        f"{last_death.get('reason', 'unknown')}) — consumer never classified this"
+                    ),
+                    "deliveryAttempts": last_death.get("count", "unknown"),
+                    "firstSeenAt": now,
+                    "failedAt": now,
+                }
+
+            poison_metrics.record_poison(incident["failureCategory"], incident["producer"])
+            logger.error(f"POISON MESSAGE CONFIRMED IN DLQ: {json.dumps(incident)} payload={event}")
         finally:
             request_id_var.reset(token)
 
 
 async def start_consumer() -> None:
+    global _dlx_exchange
     try:
         channel, exchange = await messaging.connect(settings.rabbitmq_url)
 
@@ -312,9 +419,9 @@ async def start_consumer() -> None:
 
         await messaging.declare_retry_infrastructure(channel, RETRY_EXCHANGE, RETRY_QUEUE_NAME, RETRY_DELAY_MS)
 
-        dlx = await channel.declare_exchange(DLX_EXCHANGE, aio_pika.ExchangeType.FANOUT, durable=True)
+        _dlx_exchange = await channel.declare_exchange(DLX_EXCHANGE, aio_pika.ExchangeType.FANOUT, durable=True)
         dlq = await channel.declare_queue(DLQ_NAME, durable=True)
-        await dlq.bind(dlx)
+        await dlq.bind(_dlx_exchange)
         await dlq.consume(_on_dlq_message)
         logger.info(f"consuming dead-lettered events from RabbitMQ, queue={DLQ_NAME}")
     except Exception as exc:
