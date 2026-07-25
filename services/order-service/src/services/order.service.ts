@@ -5,11 +5,12 @@ import pkg from '@prisma/client';
 const { Prisma } = pkg;
 import type { OrderStatus } from '@prisma/client';
 import type { Logger } from 'pino';
+import { randomUUID } from 'node:crypto';
+import { createId } from '@paralleldrive/cuid2';
 import { OrderRepository } from '../repositories/order.repository.js';
 import * as restaurantClient from '../clients/restaurant.client.js';
 import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
 import { assertValidTransition } from './order-status.state-machine.js';
-import { publishOrderCreated } from '../events/publisher.js';
 
 const orderRepository = new OrderRepository();
 
@@ -67,19 +68,37 @@ export async function createOrder(
     };
   });
 
-  const order = await orderRepository.create({ userId, restaurantId, totalAmount, items: orderItems });
-  log.info({ orderId: order.id, totalAmount: totalAmount.toString() }, 'order created');
-
-  // Notification is explicitly not required for this response — publish
-  // and move on. publishOrderCreated never throws, so a RabbitMQ blip
-  // can't fail an order that's already been committed to order_db.
-  publishOrderCreated({
-    orderId: order.id,
+  // Pre-generated, not left to Order's @default(cuid()) — the outbox
+  // event's payload needs the order's id *before* the insert happens,
+  // since both rows are written in the same transaction below.
+  const orderId = createId();
+  const eventId = randomUUID();
+  const outboxPayload = {
+    orderId,
     userId,
     restaurantId,
     totalAmount: totalAmount.toString(),
     requestId,
-  });
+    eventId,
+    producer: 'order-service',
+    schemaVersion: 1,
+  };
+
+  // Transactional outbox: the Order/OrderItem rows and the OutboxEvent
+  // row commit together or not at all — see order.repository.ts. No
+  // direct RabbitMQ publish here anymore; a separate outbox-publisher
+  // process (src/outbox/) polls for unpublished rows and sends them.
+  // That's what makes "the order exists" and "the event announcing it
+  // will eventually be published" impossible to get out of sync, even
+  // if RabbitMQ is completely unreachable at the moment of creation.
+  const order = await orderRepository.create(
+    { id: orderId, userId, restaurantId, totalAmount, items: orderItems },
+    { eventId, routingKey: 'order.created', payload: outboxPayload, requestId }
+  );
+  log.info(
+    { orderId: order.id, totalAmount: totalAmount.toString(), eventId },
+    'order created, outbox event recorded in the same transaction'
+  );
 
   return order;
 }

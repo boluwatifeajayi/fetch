@@ -91,18 +91,13 @@ function publish(routingKey: string, orderId: string, payload: object, requestId
   }
 }
 
-export interface OrderCreatedEvent {
-  orderId: string;
-  userId: string;
-  restaurantId: string;
-  totalAmount: string;
-  requestId: string;
-}
-
-// Kicks off the saga: payment-service listens for this to charge the order.
-export function publishOrderCreated(event: OrderCreatedEvent): void {
-  publish('order.created', event.orderId, event, event.requestId);
-}
+// order.created is no longer published from here — it's written to the
+// outbox_events table in the same Postgres transaction as the order
+// itself (see order.repository.ts / order.service.ts) and published by
+// the separate outbox-publisher process (src/outbox/). Kept this
+// module's publish() helper and EXCHANGE constant for order.confirmed/
+// order.cancelled below, which react to saga events rather than being
+// part of the initial request-handling write path.
 
 export interface OrderConfirmedEvent {
   orderId: string;

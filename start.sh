@@ -34,10 +34,10 @@ wait_for_http() {
 }
 
 start_node() {
-  local name="$1" dir="$2"
+  local name="$1" dir="$2" script="${3:-dev}"
   (
     cd "$dir"
-    exec pnpm run dev
+    exec pnpm run "$script"
   ) >>"$LOG_DIR/$name.log" 2>&1 &
   PIDS+=("$!")
   echo "    $name started (pid $!, log: logs/$name.log)"
@@ -143,6 +143,11 @@ done
 
 echo "==> [5/6] Starting the rest of the backends"
 start_node "order-service" "$ROOT_DIR/services/order-service"
+# Separate process from order-service's HTTP server on purpose — see
+# src/outbox/poller.ts. Started right alongside it since it has no HTTP
+# health endpoint of its own to gate on; it just needs Postgres (already
+# up) and will pick up RabbitMQ whenever it's reachable.
+start_node "order-outbox-publisher" "$ROOT_DIR/services/order-service" outbox-publisher
 start_node "notification-service" "$ROOT_DIR/services/notification-service"
 start_python "restaurant-service" "$ROOT_DIR/services/restaurant-service" 3002
 start_python "driver-matching-service" "$ROOT_DIR/services/driver-matching-service" 3004
