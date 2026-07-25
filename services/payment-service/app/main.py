@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import health, payments
+from app.api import diagnostics, health, payments
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIdMiddleware
@@ -59,3 +59,4 @@ def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
 
 app.include_router(health.router, prefix="/health", tags=["Health"])
 app.include_router(payments.router, prefix="/payments", tags=["Payments"])
+app.include_router(diagnostics.router, prefix="/internal", tags=["Diagnostics"])

@@ -11,6 +11,14 @@ logger = logging.getLogger(__name__)
 # aggregate (order.*, payment.*, driver.*).
 EXCHANGE_NAME = "saga-events"
 
+# Which service produced an event, and the shape version of its payload.
+# Consumers' poison-message diagnostics (see payment-service's
+# app/core/poison.py) use `producer` to attribute failures to the
+# service that emitted the bad event, not the one that choked on it —
+# and `schemaVersion` is reserved for payload-shape migrations later.
+PRODUCER = "driver-matching-service"
+SCHEMA_VERSION = 1
+
 _connection: aio_pika.abc.AbstractRobustConnection | None = None
 _channel: aio_pika.abc.AbstractChannel | None = None
 _exchange: aio_pika.abc.AbstractExchange | None = None
@@ -48,7 +56,7 @@ async def publish_event(routing_key: str, payload: dict, request_id: str) -> Non
         logger.warning(f"RabbitMQ not connected, skipping publish of {routing_key} (eventId={event_id})")
         return
     try:
-        body = {**payload, "eventId": event_id}
+        body = {**payload, "eventId": event_id, "producer": PRODUCER, "schemaVersion": SCHEMA_VERSION}
         message = aio_pika.Message(
             body=json.dumps(body).encode(),
             content_type="application/json",

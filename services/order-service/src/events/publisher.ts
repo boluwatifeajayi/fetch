@@ -8,6 +8,14 @@ const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // aggregate (order.*, payment.*, driver.*).
 export const EXCHANGE = 'saga-events';
 
+// Which service produced an event, and the shape version of its payload.
+// Consumers' poison-message diagnostics (see payment-service's
+// app/core/poison.py) use `producer` to attribute failures to the
+// service that emitted the bad event, not the one that choked on it —
+// and `schemaVersion` is reserved for payload-shape migrations later.
+const PRODUCER = 'order-service';
+const SCHEMA_VERSION = 1;
+
 let channel: Channel | null = null;
 
 async function setupChannel(model: RecoveringChannelModel): Promise<void> {
@@ -71,7 +79,7 @@ function publish(routingKey: string, orderId: string, payload: object, requestId
     return;
   }
   try {
-    const body = { ...payload, eventId };
+    const body = { ...payload, eventId, producer: PRODUCER, schemaVersion: SCHEMA_VERSION };
     channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(body)), {
       contentType: 'application/json',
       persistent: true,
