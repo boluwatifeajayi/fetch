@@ -1,0 +1,96 @@
+import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
+import { logger } from '../config/logger.js';
+import { OutboxRepository } from '../repositories/outbox.repository.js';
+
+const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
+// Same exchange every saga participant publishes to and consumes from —
+// redeclared here rather than imported from ../events/publisher.js,
+// since this poller is a genuinely separate OS process (its own
+// RabbitMQ connection, its own channel) even though it currently lives
+// in the same package.
+const EXCHANGE = 'saga-events';
+const POLL_INTERVAL_MS = 1000;
+const BATCH_SIZE = 20;
+
+const outboxRepository = new OutboxRepository();
+
+let channel: Channel | null = null;
+
+async function setupChannel(model: RecoveringChannelModel): Promise<void> {
+  const ch = await model.createChannel();
+  await ch.assertExchange(EXCHANGE, 'topic', { durable: true });
+  channel = ch;
+  logger.info({ exchange: EXCHANGE }, 'outbox publisher: RabbitMQ channel ready');
+}
+
+// One poll cycle: read a batch of unpublished rows, try to publish each,
+// mark it published on success. On failure — including "RabbitMQ isn't
+// connected at all right now" — the row is simply left untouched
+// (publishedAt stays null), so the next tick picks it up again. That's
+// the entire reliability story: no retry counters to manage here, no
+// special "is the broker back yet" logic — just "did this row get
+// published successfully or not", asked every second.
+async function pollOnce(): Promise<void> {
+  if (!channel) {
+    return;
+  }
+
+  const rows = await outboxRepository.findUnpublished(BATCH_SIZE);
+  for (const row of rows) {
+    try {
+      channel.publish(EXCHANGE, row.routingKey, Buffer.from(JSON.stringify(row.payload)), {
+        contentType: 'application/json',
+        persistent: true,
+        headers: { 'x-request-id': row.requestId },
+      });
+      await outboxRepository.markPublished(row.id);
+      logger.info(
+        { outboxId: row.id, eventId: row.eventId, routingKey: row.routingKey },
+        'outbox event published'
+      );
+    } catch (err) {
+      await outboxRepository.recordFailedAttempt(row.id, (err as Error).message);
+      logger.warn(
+        { outboxId: row.id, eventId: row.eventId, err: (err as Error).message },
+        'outbox publish attempt failed, will retry next poll cycle'
+      );
+    }
+  }
+}
+
+export function startOutboxPublisher(): void {
+  amqp
+    .connect(RABBITMQ_URL, { recovery: true })
+    .then(async (model) => {
+      logger.info({ url: RABBITMQ_URL }, 'outbox publisher: connected to RabbitMQ');
+      await setupChannel(model);
+
+      model.on('connect', () => {
+        logger.info('outbox publisher: RabbitMQ reconnected, re-establishing channel');
+        setupChannel(model).catch((err) =>
+          logger.error({ err: (err as Error).message }, 'outbox publisher: failed to re-establish channel')
+        );
+      });
+      model.on('disconnect', (err: Error) => {
+        channel = null;
+        logger.warn(
+          { err: err?.message },
+          'outbox publisher: RabbitMQ disconnected — publishing paused, rows stay pending until reconnected'
+        );
+      });
+      model.on('reconnect-failed', (err: Error) => {
+        logger.error({ err: err?.message }, 'outbox publisher: RabbitMQ gave up reconnecting');
+      });
+    })
+    .catch((err) => {
+      logger.warn(
+        { err: (err as Error).message },
+        'outbox publisher: initial RabbitMQ connection failed — will keep polling and pick up once connected'
+      );
+    });
+
+  setInterval(() => {
+    pollOnce().catch((err) => logger.error({ err: (err as Error).message }, 'outbox poll cycle failed'));
+  }, POLL_INTERVAL_MS);
+  logger.info({ intervalMs: POLL_INTERVAL_MS }, 'outbox publisher: polling started');
+}

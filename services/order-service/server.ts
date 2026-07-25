@@ -16,10 +16,12 @@ const PORT = config.port;
 // half-working state where every authenticated route would 401.
 await loadPublicKey();
 
-// Deliberately not awaited: RabbitMQ is a side effect of order creation
-// (publishing order.created), not a dependency of this service's core
-// job of creating orders. Connects in the background and reconnects on
-// its own; publishOrderCreated no-ops until it's ready.
+// Deliberately not awaited: RabbitMQ is a side effect, not a dependency
+// of this service's core job of creating orders (order.created itself
+// goes out via the outbox pattern now — see outbox-publisher.ts — this
+// connection is only for order.confirmed/order.cancelled, published in
+// reaction to saga events). Connects in the background and reconnects
+// on its own.
 initMessaging();
 // Also not awaited, same reasoning — order-service reacts to the rest of
 // the saga (driver.assigned, payment.refunded) as a background consumer.

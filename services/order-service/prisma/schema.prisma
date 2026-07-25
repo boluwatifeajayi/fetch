@@ -60,3 +60,42 @@ model OrderItem {
 
   @@index([orderId])
 }
+
+// Transactional outbox: order creation writes here in the SAME Postgres
+// transaction as the Order/OrderItem rows, so "the order exists" and
+// "the event that announces it will eventually be published" are never
+// out of sync — no dual-write between Postgres and RabbitMQ from the
+// request handler. A separate outbox-publisher process (see
+// src/outbox/) polls for unpublished rows and does the actual RabbitMQ
+// publish; this table's job is durability, not delivery.
+model OutboxEvent {
+  id          String    @id @default(cuid())
+
+  // The eventId every consumer downstream sees in the message headers/
+  // payload — assigned here, at the moment the event is durably
+  // recorded, not later at actual-publish time. A retried publish
+  // attempt (or a redelivery after this row's already been published)
+  // must carry the SAME eventId every time.
+  eventId     String    @unique
+
+  routingKey  String
+
+  // The exact JSON body to publish — built once, at insert time, so the
+  // publisher process has zero business logic: it reads a row and sends
+  // exactly what's here.
+  payload     Json
+
+  requestId   String
+
+  createdAt   DateTime  @default(now())
+  publishedAt DateTime?
+
+  // Not required for correctness (a row with publishedAt: null is
+  // unambiguously "still pending" on its own) — purely for operators
+  // debugging why a specific row hasn't gone out yet.
+  attempts    Int       @default(0)
+  lastError   String?
+
+  // Supports the publisher's core query: unpublished rows, oldest first.
+  @@index([publishedAt, createdAt])
+}

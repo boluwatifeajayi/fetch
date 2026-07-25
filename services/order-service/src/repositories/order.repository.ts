@@ -20,23 +20,44 @@ export interface CreateOrderItemInput {
   quantity: number;
 }
 
+export interface CreateOutboxEventInput {
+  eventId: string;
+  routingKey: string;
+  payload: Prisma.InputJsonValue;
+  requestId: string;
+}
+
 export class OrderRepository {
-  async create(data: {
-    userId: string;
-    restaurantId: string;
-    totalAmount: Prisma.Decimal | number;
-    items: CreateOrderItemInput[];
-  }) {
-    return prisma.order.create({
-      data: {
-        userId: data.userId,
-        restaurantId: data.restaurantId,
-        totalAmount: data.totalAmount,
-        items: {
-          create: data.items,
+  // id is caller-supplied (not @default(cuid())'s implicit generation)
+  // because the outbox event's payload needs the order's id *before*
+  // the insert happens — both rows are written in one transaction, so
+  // there's no "create the order, then find out its id, then write the
+  // event" step in between where a crash could lose the event.
+  async create(
+    data: {
+      id: string;
+      userId: string;
+      restaurantId: string;
+      totalAmount: Prisma.Decimal | number;
+      items: CreateOrderItemInput[];
+    },
+    outboxEvent: CreateOutboxEventInput
+  ) {
+    return prisma.$transaction(async (tx) => {
+      const order = await tx.order.create({
+        data: {
+          id: data.id,
+          userId: data.userId,
+          restaurantId: data.restaurantId,
+          totalAmount: data.totalAmount,
+          items: {
+            create: data.items,
+          },
         },
-      },
-      include: { items: true },
+        include: { items: true },
+      });
+      await tx.outboxEvent.create({ data: outboxEvent });
+      return order;
     });
   }
 
