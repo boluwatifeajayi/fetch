@@ -144,7 +144,17 @@ order-service     mark CANCELLED            → publish order.cancelled
 | `order.confirmed` | order-service | notification-service |
 | `order.cancelled` | order-service | notification-service |
 
-**Idempotency**: payment-service and driver-matching-service both treat a redelivered `order.created` / `payment.succeeded` as a no-op (existing `ConflictError` guards: "transaction already exists" / "assignment already exists"), not a double-charge or double-assignment. **Known gap**: a redelivered `driver.assignment_failed` could trigger a second refund — no dedup table for that yet.
+### Reliability: Outbox, Inbox, Retries, and Dead Letters
+
+At-least-once delivery over RabbitMQ creates two problems basic pub/sub doesn't solve on its own: **dual writes** (did the DB commit *and* the publish both happen?) and **duplicate delivery** (have I already handled this exact event?). Both are addressed explicitly rather than hoped away:
+
+- **Transactional Outbox** (order-service, `order.created`): placing an order writes the `Order`/`OrderItem` rows and an `outbox_events` row in the *same* Postgres transaction — there is no direct publish from the request handler, so a RabbitMQ outage can never affect order creation. A separate `outbox-publisher` process (`pnpm run outbox-publisher`, its own RabbitMQ connection) polls `outbox_events` every second, publishes unpublished rows, and marks a row published only on success; a failed or unreachable-broker attempt just leaves it for the next tick. Verified live: stopped RabbitMQ, created an order (still `201`, order exists, an unpublished outbox row exists, no saga started), restarted RabbitMQ, watched the row get published on the very next tick and the saga run to completion.
+
+- **Transactional Inbox** — the consumer-side counterpart, in payment-service (for `order.created` and `driver.assignment_failed`) and order-service (for `driver.assigned` and `payment.refunded`): every inbound event is claimed in an `inbox_events` / `InboxEvent` table, keyed by the publisher-assigned `eventId`, *before* its business effect runs. Status moves through `RECEIVED → PROCESSING → PROCESSED` / `FAILED` — richer than a bare seen/unseen flag, so a crash mid-handler or a dead-lettered event leaves a real, queryable record rather than vanishing. A redelivery that finds a `PROCESSED` claim is acked as a clean no-op: no double charge, no double refund, no duplicate `order.confirmed`/`order.cancelled` republish. The claim itself commits independently of the business write that follows it, specifically so a failed attempt (rolled back) doesn't erase the evidence that the attempt happened.
+
+- **Delayed retry queue** (payment-service): a *transient* failure (DB connectivity/timeout — not a poison message) is routed to a `payment.retry.30s` TTL queue instead of failing immediately. RabbitMQ dead-letters it back to the main exchange after 30 seconds, using its original routing key, for another attempt — up to 3 times before it's treated as permanent and dead-lettered for real.
+
+- **Dead Letter Queue** (payment-service): a `PoisonMessageError` (malformed payload, schema violation, unknown event type, business validation failure) or an exhausted transient retry is published, with full diagnostics attached (category, reason, delivery attempts, producer, schema version), straight to `payment-service.dlq` — never silently dropped, never retried forever. An in-memory sliding-window burst detector also flags when failures of the same category/producer spike, as an earlier signal than "someone happens to check the DLQ".
 
 ---
 
@@ -274,7 +284,7 @@ fetch/
 ├── services/
 │   ├── auth-service/            # Node/TS — :3001
 │   ├── restaurant-service/      # Python/FastAPI — :3002 (Redis cache-aside)
-│   ├── order-service/           # Node/TS — :3003 (retries, circuit breaker, saga publisher+consumer)
+│   ├── order-service/           # Node/TS — :3003 (retries, circuit breaker, saga publisher+consumer, outbox-publisher process)
 │   ├── driver-matching-service/ # Python/FastAPI — :3004 (saga consumer+publisher)
 │   ├── payment-service/         # Python/FastAPI — :3005 (saga consumer+publisher)
 │   └── notification-service/    # Node/TS — :3006 (saga consumer)

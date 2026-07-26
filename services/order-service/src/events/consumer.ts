@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import amqp, { Channel, ConsumeMessage, RecoveringChannelModel } from 'amqplib';
+import type { Prisma } from '@prisma/client';
 import { logger } from '../config/logger.js';
 import { EXCHANGE } from './publisher.js';
 import { publishOrderConfirmed, publishOrderCancelled } from './publisher.js';
 import * as orderService from '../services/order.service.js';
+import { InboxRepository } from '../repositories/inbox.repository.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 const QUEUE = 'order-service.saga-events';
+const inboxRepository = new InboxRepository();
 
 // order-service is both a publisher (order.created) and, for the saga,
 // a consumer too: it reacts to the two events that end the saga either
@@ -27,7 +31,7 @@ async function setupConsumer(model: RecoveringChannelModel): Promise<void> {
 
 async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<void> {
   const routingKey = msg.fields.routingKey;
-  let event: { orderId: string; userId?: string; requestId: string; reason?: string };
+  let event: { orderId: string; userId?: string; requestId: string; reason?: string; eventId?: string };
   try {
     event = JSON.parse(msg.content.toString());
   } catch (err) {
@@ -38,8 +42,20 @@ async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<voi
 
   const requestId = (msg.properties.headers?.['x-request-id'] as string | undefined) || event.requestId;
   const log = logger.child({ requestId });
+  // Every publisher in this system sets eventId; fall back to a fresh
+  // one only for a message that somehow arrived without it, so a
+  // missing eventId can never crash processing — only skip
+  // deduplication for that one message.
+  const eventId = event.eventId || randomUUID();
 
   try {
+    const outcome = await inboxRepository.claim(eventId, routingKey, event as unknown as Prisma.InputJsonValue);
+    if (outcome === 'duplicate') {
+      log.info({ orderId: event.orderId, routingKey, eventId }, 'event already processed, skipping (idempotent)');
+      channel.ack(msg);
+      return;
+    }
+
     if (routingKey === 'driver.assigned') {
       log.info({ orderId: event.orderId }, 'driver assigned — confirming order');
       const order = await orderService.updateOrderStatus(event.orderId, 'CONFIRMED');
@@ -56,12 +72,14 @@ async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<voi
     } else {
       log.warn({ routingKey }, 'unhandled saga event routing key');
     }
+    await inboxRepository.complete(eventId);
     channel.ack(msg);
   } catch (err) {
     log.error(
-      { orderId: event.orderId, routingKey, err: (err as Error).message },
+      { orderId: event.orderId, routingKey, eventId, err: (err as Error).message },
       'failed to process saga event'
     );
+    await inboxRepository.fail(eventId, (err as Error).message);
     channel.nack(msg, false, false);
   }
 }

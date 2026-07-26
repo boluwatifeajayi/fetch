@@ -97,7 +97,7 @@ async def publish_event(routing_key: str, payload: dict, request_id: str) -> Non
     Every event gets a fresh, globally unique eventId — distinct from
     requestId (which identifies the customer request that *caused* this
     event, and can span several events). eventId is what a consumer
-    checks against its own processed_events table to tell "genuinely new
+    checks against its own inbox_events table to tell "genuinely new
     event" apart from "RabbitMQ redelivered this because my ack didn't
     land" — at-least-once delivery means the same eventId can legitimately
     arrive more than once.
