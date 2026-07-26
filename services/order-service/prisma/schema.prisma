@@ -99,3 +99,39 @@ model OutboxEvent {
   // Supports the publisher's core query: unpublished rows, oldest first.
   @@index([publishedAt, createdAt])
 }
+
+enum InboxEventStatus {
+  RECEIVED
+  PROCESSING
+  PROCESSED
+  FAILED
+}
+
+// Consumer-side companion to OutboxEvent, for the saga events this
+// service consumes (driver.assigned, payment.refunded — see
+// src/events/consumer.ts). Every inbound event is claimed here, keyed
+// by the producer-assigned eventId, before its business effect runs —
+// same "have I seen this exact event before?" guarantee payment-service
+// gets from its own inbox_events table, and richer than a bare
+// processed/not-processed flag: PROCESSING makes a crash mid-handler
+// visible as stuck rather than indistinguishable from "never arrived",
+// and FAILED keeps a queryable record of what needs attention instead
+// of only ever showing up in logs.
+model InboxEvent {
+  id          String            @id @default(cuid())
+  eventId     String            @unique
+  routingKey  String
+  status      InboxEventStatus  @default(RECEIVED)
+
+  // The raw event body, kept for replay/audit — without this, a FAILED
+  // row tells you *that* something broke but not what to reprocess.
+  payload     Json
+
+  receivedAt  DateTime          @default(now())
+  processedAt DateTime?
+
+  attempts    Int               @default(0)
+  lastError   String?
+
+  @@index([status])
+}

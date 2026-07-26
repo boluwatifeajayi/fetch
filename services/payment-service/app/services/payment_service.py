@@ -13,12 +13,13 @@ from app.services import stripe_client
 logger = logging.getLogger(__name__)
 
 
-def create_transaction(db: Session, data: TransactionCreate) -> Transaction:
-    # If this arrived as part of the order flow, this carries the same
-    # X-Request-ID as the original "place order" call — not automatic yet
-    # (order-service doesn't call this endpoint itself in Phase 1), but the
-    # plumbing is ready for when it does.
-    logger.info(f"creating payment transaction for order {data.order_id}")
+def stage_transaction(db: Session, data: TransactionCreate) -> Transaction:
+    """Builds and stages a Transaction row (via db.add) without committing.
+    Mirrors stage_refund below — exists so a caller that needs
+    transactional control (the saga consumer, which must commit the
+    transaction and its inbox record together in one atomic transaction)
+    can compose this with other work instead of getting an implicit
+    commit partway through."""
     existing = db.query(Transaction).filter(Transaction.order_id == data.order_id).first()
     if existing is not None:
         raise ConflictError(f"A transaction already exists for order {data.order_id}")
@@ -36,6 +37,16 @@ def create_transaction(db: Session, data: TransactionCreate) -> Transaction:
         stripe_payment_intent_id=intent["id"],
     )
     db.add(transaction)
+    return transaction
+
+
+def create_transaction(db: Session, data: TransactionCreate) -> Transaction:
+    # If this arrived as part of the order flow, this carries the same
+    # X-Request-ID as the original "place order" call — not automatic yet
+    # (order-service doesn't call this endpoint itself in Phase 1), but the
+    # plumbing is ready for when it does.
+    logger.info(f"creating payment transaction for order {data.order_id}")
+    transaction = stage_transaction(db, data)
     db.commit()
     db.refresh(transaction)
     logger.info(f"transaction {transaction.id} created for order {data.order_id}: {transaction.status}")

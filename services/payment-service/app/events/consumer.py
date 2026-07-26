@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import aio_pika
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
-from app.core import messaging, poison_metrics
+from app.core import inbox, messaging, poison_metrics
 from app.core.config import settings
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.logging import request_id_var
@@ -20,7 +20,6 @@ from app.core.poison import (
     UnknownEventTypeError,
 )
 from app.db.session import SessionLocal
-from app.models.processed_event import ProcessedEvent
 from app.schemas.refund import RefundCreate
 from app.schemas.transaction import TransactionCreate
 from app.services import payment_service
@@ -87,9 +86,19 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, TRANSIENT_EXCEPTION_TYPES)
 
 
-async def _handle_order_created(event: dict, request_id: str) -> None:
+def _charge_transactionally(event: dict, event_id: str, routing_key: str) -> tuple[str, object | None]:
+    """Runs on a worker thread (sync SQLAlchemy). Same inbox-pattern shape
+    as _refund_transactionally below: claim the eventId, do the charge,
+    and complete the inbox record all inside one DB transaction, so a
+    message can never be recorded as handled without the transaction
+    actually existing (or vice versa).
+    """
     db = SessionLocal()
     try:
+        outcome = inbox.claim(db, event_id, routing_key, event)
+        if outcome is inbox.ClaimOutcome.DUPLICATE:
+            return "duplicate", None
+
         try:
             order_id = event["orderId"]
             total_amount = event["totalAmount"]
@@ -112,47 +121,81 @@ async def _handle_order_created(event: dict, request_id: str) -> None:
             raise BusinessValidationError(f"transaction amount must be positive, got {data.amount}")
 
         try:
-            # payment_service.* is sync SQLAlchemy — run off the event loop
-            # so one slow DB call can't stall every other message/request
-            # this process is handling.
-            transaction = await asyncio.to_thread(payment_service.create_transaction, db, data)
+            transaction = payment_service.stage_transaction(db, data)
         except ConflictError:
-            # Redelivered message for an order we've already charged —
-            # idempotent no-op, not a failure.
-            logger.info(f"order {order_id} already has a transaction, skipping (idempotent)")
-            return
-        await messaging.publish_event(
-            "payment.succeeded",
-            {
-                "orderId": order_id,
-                "userId": event.get("userId"),
-                "restaurantId": event.get("restaurantId"),
-                "totalAmount": total_amount,
-                "transactionId": str(transaction.id),
-                "requestId": request_id,
-            },
-            request_id,
-        )
-        # Anything else (a DB error, ...) is left to propagate — see
-        # _on_message / _handle_processing_failure. Publishing
-        # payment.failed here unconditionally, on the very first
-        # attempt, would declare the charge dead before the configured
-        # retries even ran.
+            # transactions.order_id's unique constraint independently
+            # guarantees this even if the inbox row were ever lost — but
+            # under normal operation the inbox claim above already caught
+            # it. Belt-and-suspenders, not the primary mechanism.
+            inbox.complete(db, event_id)
+            db.commit()
+            return "duplicate", None
+
+        inbox.complete(db, event_id)
+        db.commit()
+        db.refresh(transaction)
+        return "charged", transaction
+    except IntegrityError:
+        # Lost a race with another delivery of the same event — someone
+        # else's transaction already inserted this event_id and committed
+        # first. Same outcome as "duplicate", just discovered at commit
+        # time instead of the check above.
+        db.rollback()
+        return "duplicate", None
+    except PoisonMessageError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
 
-def _refund_transactionally(event: dict, event_id: str) -> tuple[str, object | None]:
+async def _handle_order_created(event: dict, event_id: str, routing_key: str, request_id: str) -> None:
+    # Deliberately not caught here: an exception propagates out of this
+    # function and out of _on_message's try block, landing in
+    # _handle_processing_failure — which classifies it and decides
+    # retry-queue vs. dead-letter. If the transaction didn't commit, the
+    # message must not be acked here, or a genuine failure would silently
+    # lose the charge.
+    outcome, transaction = await asyncio.to_thread(_charge_transactionally, event, event_id, routing_key)
+
+    if outcome == "duplicate":
+        logger.info(f"event {event_id} already processed, skipping charge (idempotent)")
+        return
+
+    logger.info(f"transaction {transaction.id} created for order {event['orderId']} (event {event_id})")
+    await messaging.publish_event(
+        "payment.succeeded",
+        {
+            "orderId": event["orderId"],
+            "userId": event.get("userId"),
+            "restaurantId": event.get("restaurantId"),
+            "totalAmount": event["totalAmount"],
+            "transactionId": str(transaction.id),
+            "requestId": request_id,
+        },
+        request_id,
+    )
+    # Anything else (a DB error, ...) is left to propagate — see
+    # _on_message / _handle_processing_failure. Publishing payment.failed
+    # here unconditionally, on the very first attempt, would declare the
+    # charge dead before the configured retries even ran.
+
+
+def _refund_transactionally(event: dict, event_id: str, routing_key: str) -> tuple[str, object | None]:
     """Runs on a worker thread (sync SQLAlchemy). Mirrors how production
     systems implement idempotent consumers under at-least-once delivery:
-    check the eventId, do the refund, and record the eventId as processed
-    all inside one DB transaction — so either both happen or neither does,
-    and a message can never be recorded as handled without the refund
-    actually existing (or vice versa).
+    claim the eventId via the shared inbox, do the refund, and complete
+    the inbox record all inside one DB transaction — so either both
+    happen or neither does, and a message can never be recorded as
+    handled without the refund actually existing (or vice versa).
     """
     db = SessionLocal()
     try:
-        if db.get(ProcessedEvent, event_id) is not None:
+        outcome = inbox.claim(db, event_id, routing_key, event)
+        if outcome is inbox.ClaimOutcome.DUPLICATE:
             return "duplicate", None
 
         try:
@@ -163,12 +206,17 @@ def _refund_transactionally(event: dict, event_id: str) -> tuple[str, object | N
         try:
             transaction = payment_service.get_transaction_for_order(db, order_id)
         except NotFoundError:
+            # Nothing to refund — but the claim above already staged a
+            # PROCESSING row; complete it anyway so a redelivery of this
+            # exact event doesn't re-attempt the lookup forever.
+            inbox.complete(db, event_id)
+            db.commit()
             return "no_transaction", None
 
         refund = payment_service.stage_refund(
             db, transaction, RefundCreate(amount=transaction.amount, reason="driver assignment failed")
         )
-        db.add(ProcessedEvent(event_id=event_id, routing_key="driver.assignment_failed"))
+        inbox.complete(db, event_id)
         db.commit()
         db.refresh(refund)
         return "refunded", refund
@@ -189,14 +237,14 @@ def _refund_transactionally(event: dict, event_id: str) -> tuple[str, object | N
         db.close()
 
 
-async def _handle_driver_assignment_failed(event: dict, event_id: str, request_id: str) -> None:
+async def _handle_driver_assignment_failed(event: dict, event_id: str, routing_key: str, request_id: str) -> None:
     # Deliberately not caught here: an exception propagates out of this
     # function and out of _on_message's try block, landing in
     # _handle_processing_failure — which classifies it and decides
     # retry-queue vs. dead-letter. If the transaction didn't commit, the
     # message must not be acked here, or a genuine failure would silently
     # lose the refund.
-    outcome, refund = await asyncio.to_thread(_refund_transactionally, event, event_id)
+    outcome, refund = await asyncio.to_thread(_refund_transactionally, event, event_id, routing_key)
 
     if outcome == "duplicate":
         logger.info(f"event {event_id} already processed, skipping refund (idempotent)")
@@ -258,6 +306,21 @@ async def _send_to_dlq(
     await _dlx_exchange.publish(message, routing_key=original_routing_key)
 
 
+def _mark_inbox_failed(event_id: str, error: str) -> None:
+    """Best-effort: reflects a terminal (DLQ-bound) failure back onto the
+    inbox row for operational visibility — "show me every FAILED event"
+    becomes a query against inbox_events instead of scraping DLQ logs. A
+    no-op if no row exists yet (e.g. the failure happened before claim()
+    ever ran, such as a JSON parse error), so this never introduces a new
+    way for _handle_processing_failure itself to fail."""
+    db = SessionLocal()
+    try:
+        inbox.fail(db, event_id, error)
+        db.commit()
+    finally:
+        db.close()
+
+
 async def _handle_processing_failure(
     message: aio_pika.abc.AbstractIncomingMessage, event: dict, event_id: str, request_id: str, exc: Exception
 ) -> None:
@@ -268,6 +331,7 @@ async def _handle_processing_failure(
     retries)."""
     if isinstance(exc, PoisonMessageError):
         logger.error(f"poison message ({exc.category.value}) for event {event_id}: {exc}")
+        await asyncio.to_thread(_mark_inbox_failed, event_id, str(exc))
         await _send_to_dlq(message.routing_key, event, event_id, exc.category, str(exc))
         await message.ack()
         return
@@ -306,6 +370,7 @@ async def _handle_processing_failure(
 
         reason = f"exhausted {MAX_TRANSIENT_RETRIES} transient retries: {exc}"
         logger.error(f"event {event_id} {reason} — dead-lettering")
+        await asyncio.to_thread(_mark_inbox_failed, event_id, reason)
         await _send_to_dlq(message.routing_key, event, event_id, PoisonCategory.UNEXPECTED_PROCESSING_ERROR, reason)
         await message.ack()
         return
@@ -313,6 +378,7 @@ async def _handle_processing_failure(
     # Unclassified/unexpected exception — not one of our named poison
     # categories, and not a recognized transient type either.
     logger.error(f"unexpected failure processing event {event_id}: {exc} — dead-lettering")
+    await asyncio.to_thread(_mark_inbox_failed, event_id, str(exc))
     await _send_to_dlq(message.routing_key, event, event_id, PoisonCategory.UNEXPECTED_PROCESSING_ERROR, str(exc))
     await message.ack()
 
@@ -339,10 +405,10 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
 
         if message.routing_key == "order.created":
             logger.info(f"received order.created for order {event.get('orderId')} (event {event_id})")
-            await _handle_order_created(event, request_id)
+            await _handle_order_created(event, event_id, message.routing_key, request_id)
         elif message.routing_key == "driver.assignment_failed":
             logger.info(f"received driver.assignment_failed for order {event.get('orderId')} (event {event_id})")
-            await _handle_driver_assignment_failed(event, event_id, request_id)
+            await _handle_driver_assignment_failed(event, event_id, message.routing_key, request_id)
         else:
             raise UnknownEventTypeError(f"no handler registered for routing key '{message.routing_key}'")
 
