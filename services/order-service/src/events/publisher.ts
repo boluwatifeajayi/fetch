@@ -51,6 +51,16 @@ export function initMessaging(): void {
       model.on('reconnect-failed', (err: Error) => {
         logger.error({ err: err?.message }, 'RabbitMQ gave up reconnecting');
       });
+      // Node's EventEmitter throws (crashing the whole process) if an
+      // 'error' event has no listener — verified live: this connection
+      // crashed silently overnight on an "Unexpected close" with no
+      // handler here, and tsx watch doesn't respawn on a crash, only on
+      // file changes, so it just stayed dead. 'disconnect' above already
+      // covers the reconnect story; this only exists to stop the event
+      // itself from taking the process down.
+      model.on('error', (err: Error) => {
+        logger.warn({ err: err?.message }, 'RabbitMQ connection error');
+      });
     })
     .catch((err) => {
       logger.warn(

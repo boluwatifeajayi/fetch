@@ -28,11 +28,12 @@ def stage_transaction(db: Session, data: TransactionCreate) -> Transaction:
     # handle its failure modes (card declined, network error, webhook-based
     # async confirmation), and only mark the transaction "succeeded" once
     # Stripe actually confirms it — not synchronously, not unconditionally.
-    intent = stripe_client.create_payment_intent(float(data.amount), data.order_id)
+    intent = stripe_client.create_payment_intent(float(data.amount), data.order_id, data.currency)
 
     transaction = Transaction(
         order_id=data.order_id,
         amount=data.amount,
+        currency=data.currency,
         status=intent["status"],
         stripe_payment_intent_id=intent["id"],
     )

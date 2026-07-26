@@ -156,6 +156,22 @@ At-least-once delivery over RabbitMQ creates two problems basic pub/sub doesn't 
 
 - **Dead Letter Queue** (payment-service): a `PoisonMessageError` (malformed payload, schema violation, unknown event type, business validation failure) or an exhausted transient retry is published, with full diagnostics attached (category, reason, delivery attempts, producer, schema version), straight to `payment-service.dlq` — never silently dropped, never retried forever. An in-memory sliding-window burst detector also flags when failures of the same category/producer spike, as an earlier signal than "someone happens to check the DLQ".
 
+### Event Schema Versioning
+
+Every event published in this system carries `producer` and `schemaVersion` fields in its payload (see `publish_event`/`publish` in each service's messaging module) — added during the poison-message work but unused until now. `order.created` is the first event to actually use it:
+
+```
+v1  { ..., "totalAmount": "9.99" }                                    schemaVersion: 1  (implicitly USD)
+v2  { ..., "amount": { "value": "9.99", "currency": "USD" } }         schemaVersion: 2
+```
+
+The change is deliberately not a cosmetic rename — `totalAmount` (a bare string) becomes a structured `amount` object, forcing real normalization logic on the consumer side rather than a find-and-replace. Both consumers of `order.created` (payment-service and notification-service) parse through a small **version-aware parser** — `app/core/event_versioning.py` (Python) and `src/events/order-created.parser.ts` (TypeScript), independent implementations of the same convention, not shared code — that dispatches on `schemaVersion` and produces one normalized shape (`orderId`, `amount`, `currency`) the rest of the handler works with. Nothing downstream of the parser knows or cares which version actually arrived on the wire; a v1 payload gets `currency` defaulted to `USD` (v1 never had a concept of currency — every v1 event was implicitly USD), and `payment-service`'s `transactions.currency` column persists whichever currency actually applied.
+
+- **Dual-version support**: order-service (the producer) only ever emits v2 now, but both consumers still accept v1 for backward compatibility — verified live by publishing a synthetic v1-shaped event directly and confirming it's charged correctly with `currency` defaulted to `USD`.
+- **Logging version usage**: every successfully parsed `order.created` logs its `schemaVersion` and `currency`; a v1 event additionally logs a `WARNING`-level deprecation notice (`order.created v1 received ... deprecated, producer should migrate to v2`) in both consumers — the signal to watch before removing v1 support for good.
+- **Unsupported versions are poison, not silent failures**: an event with a `schemaVersion` neither parser recognizes raises `SchemaViolationError`, gets dead-lettered with full diagnostics, and leaves a `FAILED` row in `inbox_events` — verified live with a synthetic `schemaVersion: 99` event.
+- **Deprecating v1 cleanly**: once the `order.created v1` warning stops appearing in production logs for a full deployment cycle, delete `_parse_v1`/`parseV1` and the `version == 1` entry in each parser's dispatch table — nothing else in either consumer needs to change. Until then, any producer still on v1 keeps working exactly as before.
+
 ---
 
 ## Service Architecture
