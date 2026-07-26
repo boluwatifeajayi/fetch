@@ -1,6 +1,7 @@
 import amqp, { Channel, ConsumeMessage, RecoveringChannelModel } from 'amqplib';
 import { logger } from '../config/logger.js';
 import { dispatchNotification } from '../services/notification.service.js';
+import { parseOrderCreated } from './order-created.parser.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -32,9 +33,9 @@ interface OrderEvent {
   orderId: string;
   userId: string;
   restaurantId?: string;
-  totalAmount?: string;
   reason?: string;
   requestId: string;
+  [key: string]: unknown;
 }
 
 function handleMessage(msg: ConsumeMessage, channel: Channel): void {
@@ -55,12 +56,31 @@ function handleMessage(msg: ConsumeMessage, channel: Channel): void {
     log.info({ orderId: event.orderId, routingKey }, `received ${routingKey} event`);
 
     if (routingKey === 'order.created') {
+      // order.created is versioned (see order-created.parser.ts) —
+      // order.confirmed/order.cancelled below carry no amount, so they
+      // never needed a version-aware parser in the first place.
+      const parsed = parseOrderCreated(event);
+      if (parsed.schemaVersion === 1) {
+        log.warn(
+          { orderId: parsed.orderId },
+          'order.created v1 received — deprecated, producer should migrate to v2'
+        );
+      }
+      log.info(
+        { orderId: parsed.orderId, schemaVersion: parsed.schemaVersion, currency: parsed.currency },
+        'order.created schema version'
+      );
       dispatchNotification(
         {
-          userId: event.userId,
+          userId: parsed.userId,
           type: 'ORDER_PLACED',
           channel: 'email',
-          payload: { orderId: event.orderId, restaurantId: event.restaurantId, totalAmount: event.totalAmount },
+          payload: {
+            orderId: parsed.orderId,
+            restaurantId: parsed.restaurantId,
+            totalAmount: parsed.amount,
+            currency: parsed.currency,
+          },
         },
         log
       );
@@ -112,6 +132,13 @@ export function initConsumer(): void {
       });
       model.on('reconnect-failed', (err: Error) => {
         logger.error({ err: err?.message }, 'RabbitMQ gave up reconnecting');
+      });
+      // Node's EventEmitter throws (crashing the process) if an 'error'
+      // event has no listener — verified live against order-service's
+      // identical connections, one of which crashed silently overnight
+      // from exactly this gap.
+      model.on('error', (err: Error) => {
+        logger.warn({ err: err?.message }, 'RabbitMQ connection error');
       });
     })
     .catch((err) => {

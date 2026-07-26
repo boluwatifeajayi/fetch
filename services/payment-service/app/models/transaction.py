@@ -20,6 +20,12 @@ class Transaction(Base):
 
     amount: Mapped[float] = mapped_column(Numeric(10, 2), nullable=False)
 
+    # order.created didn't carry a currency at all until schemaVersion 2
+    # (see app/core/event_versioning.py) — every event before that was
+    # implicitly USD. default="USD" both backfills existing rows and
+    # covers v1 events, which still don't send one.
+    currency: Mapped[str] = mapped_column(String, nullable=False, default="USD", server_default="USD")
+
     # Stub-only values for now: always "succeeded" (see stripe_client.py).
     # Not an enum yet — no real failure/pending paths exist until Stripe
     # is actually wired in.

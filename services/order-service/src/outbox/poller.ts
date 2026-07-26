@@ -81,6 +81,18 @@ export function startOutboxPublisher(): void {
       model.on('reconnect-failed', (err: Error) => {
         logger.error({ err: err?.message }, 'outbox publisher: RabbitMQ gave up reconnecting');
       });
+      // Node's EventEmitter throws (crashing the process) if an 'error'
+      // event has no listener — this is what actually killed this
+      // process live: an "Unexpected close" with no handler here crashed
+      // it silently, and since tsx watch only respawns on file changes
+      // (not on crashes), it just stayed dead — outbox_events rows piled
+      // up unpublished with nothing polling them, defeating the entire
+      // point of the outbox pattern. 'disconnect' above already covers
+      // the reconnect story; this only stops the event itself from
+      // taking the process down.
+      model.on('error', (err: Error) => {
+        logger.warn({ err: err?.message }, 'outbox publisher: RabbitMQ connection error');
+      });
     })
     .catch((err) => {
       logger.warn(

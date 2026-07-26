@@ -11,9 +11,12 @@ changes needed anywhere else in the service.
 import uuid
 
 
-def create_payment_intent(amount: float, order_id: str) -> dict:
+def create_payment_intent(amount: float, order_id: str, currency: str = "USD") -> dict:
     """Stub for stripe.PaymentIntent.create(...). Always "succeeds" —
-    there's no real charge, no card, no failure path yet."""
+    there's no real charge, no card, no failure path yet. Takes currency
+    because the real Stripe API requires one on every PaymentIntent; the
+    stub doesn't do anything with it, but the signature stays honest
+    about what a real integration would need."""
     return {
         "id": f"pi_stub_{uuid.uuid4().hex}",
         "status": "succeeded",

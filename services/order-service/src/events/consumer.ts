@@ -98,6 +98,12 @@ export function initConsumer(): void {
       model.on('disconnect', (err: Error) => {
         logger.warn({ err: err?.message }, 'RabbitMQ disconnected — saga events will queue up until reconnected');
       });
+      // Node's EventEmitter throws (crashing the process) if an 'error'
+      // event has no listener — see publisher.ts's identical handler for
+      // the live crash this was verified against.
+      model.on('error', (err: Error) => {
+        logger.warn({ err: err?.message }, 'RabbitMQ connection error');
+      });
     })
     .catch((err) => {
       logger.warn(

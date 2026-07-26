@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from app.core import inbox, messaging, poison_metrics
 from app.core.config import settings
+from app.core.event_versioning import NormalizedOrderCreated, parse_order_created
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.logging import request_id_var
 from app.core.poison import (
@@ -86,39 +87,41 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, TRANSIENT_EXCEPTION_TYPES)
 
 
-def _charge_transactionally(event: dict, event_id: str, routing_key: str) -> tuple[str, object | None]:
+def _charge_transactionally(
+    event: dict, event_id: str, routing_key: str
+) -> tuple[str, object | None, NormalizedOrderCreated | None]:
     """Runs on a worker thread (sync SQLAlchemy). Same inbox-pattern shape
     as _refund_transactionally below: claim the eventId, do the charge,
     and complete the inbox record all inside one DB transaction, so a
     message can never be recorded as handled without the transaction
     actually existing (or vice versa).
+
+    Parsing (see app/core/event_versioning.py) deliberately happens
+    *after* claim(), not before: claim() must run first so every
+    order.created with a new eventId gets an inbox row regardless of
+    whether it turns out to be poison — an unsupported schemaVersion or a
+    missing field is exactly the kind of failure the inbox's FAILED
+    status exists to make visible. Parsing before claiming would mean a
+    version-violation never gets an inbox row at all, quietly undoing
+    that guarantee.
     """
     db = SessionLocal()
     try:
         outcome = inbox.claim(db, event_id, routing_key, event)
         if outcome is inbox.ClaimOutcome.DUPLICATE:
-            return "duplicate", None
+            return "duplicate", None, None
 
-        try:
-            order_id = event["orderId"]
-            total_amount = event["totalAmount"]
-        except KeyError as exc:
-            raise SchemaViolationError(f"order.created missing required field: {exc}") from exc
+        parsed = parse_order_created(event)
 
-        try:
-            data = TransactionCreate(order_id=order_id, amount=total_amount)
-        except ValueError as exc:
-            # Pydantic's ValidationError is a ValueError subclass — a
-            # field was present but the wrong shape (e.g. totalAmount
-            # isn't a valid decimal).
-            raise SchemaViolationError(f"order.created has an invalid field: {exc}") from exc
-
-        if data.amount <= 0:
+        if parsed.amount <= 0:
             # Structurally fine, semantically not: a real business rule,
             # not a shape problem. This is what actually exercises
             # BusinessValidationFailure — everything else in this
-            # handler is a shape/type concern.
-            raise BusinessValidationError(f"transaction amount must be positive, got {data.amount}")
+            # handler is a shape/type concern, already resolved by the
+            # parser.
+            raise BusinessValidationError(f"transaction amount must be positive, got {parsed.amount}")
+
+        data = TransactionCreate(order_id=parsed.order_id, amount=parsed.amount, currency=parsed.currency)
 
         try:
             transaction = payment_service.stage_transaction(db, data)
@@ -129,19 +132,19 @@ def _charge_transactionally(event: dict, event_id: str, routing_key: str) -> tup
             # it. Belt-and-suspenders, not the primary mechanism.
             inbox.complete(db, event_id)
             db.commit()
-            return "duplicate", None
+            return "duplicate", None, None
 
         inbox.complete(db, event_id)
         db.commit()
         db.refresh(transaction)
-        return "charged", transaction
+        return "charged", transaction, parsed
     except IntegrityError:
         # Lost a race with another delivery of the same event — someone
         # else's transaction already inserted this event_id and committed
         # first. Same outcome as "duplicate", just discovered at commit
         # time instead of the check above.
         db.rollback()
-        return "duplicate", None
+        return "duplicate", None, None
     except PoisonMessageError:
         db.rollback()
         raise
@@ -153,26 +156,38 @@ def _charge_transactionally(event: dict, event_id: str, routing_key: str) -> tup
 
 
 async def _handle_order_created(event: dict, event_id: str, routing_key: str, request_id: str) -> None:
-    # Deliberately not caught here: an exception propagates out of this
-    # function and out of _on_message's try block, landing in
+    # Deliberately not caught here: an exception (including a
+    # SchemaViolationError from an unsupported/missing schemaVersion —
+    # see parse_order_created inside _charge_transactionally) propagates
+    # out of this function and out of _on_message's try block, landing in
     # _handle_processing_failure — which classifies it and decides
     # retry-queue vs. dead-letter. If the transaction didn't commit, the
     # message must not be acked here, or a genuine failure would silently
     # lose the charge.
-    outcome, transaction = await asyncio.to_thread(_charge_transactionally, event, event_id, routing_key)
+    outcome, transaction, parsed = await asyncio.to_thread(_charge_transactionally, event, event_id, routing_key)
 
     if outcome == "duplicate":
         logger.info(f"event {event_id} already processed, skipping charge (idempotent)")
         return
 
-    logger.info(f"transaction {transaction.id} created for order {event['orderId']} (event {event_id})")
+    if parsed.schema_version == 1:
+        logger.warning(
+            f"order.created v1 received from {event.get('producer', 'unknown')} (event {event_id}) — "
+            "deprecated, producer should migrate to v2 (see app/core/event_versioning.py)"
+        )
+    logger.info(
+        f"order.created schemaVersion={parsed.schema_version} currency={parsed.currency} "
+        f"for order {parsed.order_id} (event {event_id})"
+    )
+    logger.info(f"transaction {transaction.id} created for order {parsed.order_id} (event {event_id})")
     await messaging.publish_event(
         "payment.succeeded",
         {
-            "orderId": event["orderId"],
+            "orderId": parsed.order_id,
             "userId": event.get("userId"),
             "restaurantId": event.get("restaurantId"),
-            "totalAmount": event["totalAmount"],
+            "totalAmount": str(transaction.amount),
+            "currency": transaction.currency,
             "transactionId": str(transaction.id),
             "requestId": request_id,
         },

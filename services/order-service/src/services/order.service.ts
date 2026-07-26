@@ -73,15 +73,21 @@ export async function createOrder(
   // since both rows are written in the same transaction below.
   const orderId = createId();
   const eventId = randomUUID();
+  // schemaVersion 2: totalAmount (a bare string, implicitly USD) became
+  // a structured amount object with an explicit currency — see
+  // payment-service's app/core/event_versioning.py, the consumer that
+  // actually cares about this distinction. v1 is still accepted there
+  // (and by notification-service) for backward compatibility, but this
+  // producer only ever emits v2 going forward.
   const outboxPayload = {
     orderId,
     userId,
     restaurantId,
-    totalAmount: totalAmount.toString(),
+    amount: { value: totalAmount.toString(), currency: 'USD' },
     requestId,
     eventId,
     producer: 'order-service',
-    schemaVersion: 1,
+    schemaVersion: 2,
   };
 
   // Transactional outbox: the Order/OrderItem rows and the OutboxEvent
