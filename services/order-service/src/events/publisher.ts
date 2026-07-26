@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
 import { logger } from '../config/logger.js';
+import { validateEvent } from './schema-validator.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -88,8 +89,18 @@ function publish(routingKey: string, orderId: string, payload: object, requestId
     logger.warn({ routingKey, orderId, eventId }, 'RabbitMQ not connected, skipping publish');
     return;
   }
+  const body = { ...payload, eventId, producer: PRODUCER, schemaVersion: SCHEMA_VERSION };
   try {
-    const body = { ...payload, eventId, producer: PRODUCER, schemaVersion: SCHEMA_VERSION };
+    validateEvent(routingKey, SCHEMA_VERSION, body);
+  } catch (err) {
+    // Fail fast: an event that doesn't match its own contract is never
+    // published. A bug in this service, not a transient RabbitMQ issue —
+    // logged at error level, unlike the warn used for connectivity
+    // failures below.
+    logger.error({ routingKey, orderId, eventId, err: (err as Error).message }, `refusing to publish ${routingKey}`);
+    return;
+  }
+  try {
     channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(body)), {
       contentType: 'application/json',
       persistent: true,

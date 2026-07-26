@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "order.created.v2.schema.json",
+  "title": "order.created v2",
+  "description": "totalAmount (a bare string, implicitly USD) became a structured amount object with an explicit currency. The current version order-service produces — see order.created.v1.schema.json for the deprecated predecessor still accepted by consumers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["orderId", "userId", "restaurantId", "amount", "requestId", "eventId", "producer", "schemaVersion"],
+  "properties": {
+    "orderId": { "type": "string", "minLength": 1 },
+    "userId": { "type": "string", "minLength": 1 },
+    "restaurantId": { "type": "string", "minLength": 1 },
+    "amount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "currency"],
+      "properties": {
+        "value": { "type": "string", "pattern": "^\\d+(\\.\\d{1,2})?$" },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      }
+    },
+    "requestId": { "type": "string", "minLength": 1 },
+    "eventId": { "type": "string", "minLength": 1 },
+    "producer": { "type": "string", "minLength": 1 },
+    "schemaVersion": { "const": 2 }
+  }
+}

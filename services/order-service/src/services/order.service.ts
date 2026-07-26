@@ -11,6 +11,7 @@ import { OrderRepository } from '../repositories/order.repository.js';
 import * as restaurantClient from '../clients/restaurant.client.js';
 import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
 import { assertValidTransition } from './order-status.state-machine.js';
+import { validateEvent } from '../events/schema-validator.js';
 
 const orderRepository = new OrderRepository();
 
@@ -89,6 +90,17 @@ export async function createOrder(
     producer: 'order-service',
     schemaVersion: 2,
   };
+
+  // Fail fast: validate against the shared contract before this event
+  // is ever durably recorded, let alone published — an outbox row that
+  // doesn't match its own schema would just sit there failing forever
+  // once poller.ts revalidates it too (see poller.ts). This should
+  // never actually trip in practice (the payload above is built from
+  // known-good, already-validated inputs), but if it ever does, that's
+  // a real bug in this function, not bad client input — the whole order
+  // creation request is rejected rather than silently persisting a
+  // doomed event.
+  validateEvent('order.created', outboxPayload.schemaVersion, outboxPayload);
 
   // Transactional outbox: the Order/OrderItem rows and the OutboxEvent
   // row commit together or not at all — see order.repository.ts. No

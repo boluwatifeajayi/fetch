@@ -3,12 +3,14 @@
   "version": "1.0.0",
   "description": "Notification service boilerplate in Node.js, Express and TypeScript",
   "main": "dist/server.js",
+  "type": "module",
   "scripts": {
     "dev": "tsx watch server.ts",
     "build": "tsc",
     "start": "node dist/server.js"
   },
   "dependencies": {
+    "ajv": "^8.20.0",
     "amqplib": "^2.0.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",

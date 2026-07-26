@@ -1,6 +1,7 @@
 import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
 import { logger } from '../config/logger.js';
 import { OutboxRepository } from '../repositories/outbox.repository.js';
+import { validateEvent, SchemaContractViolationError } from '../events/schema-validator.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Same exchange every saga participant publishes to and consumes from —
@@ -38,6 +39,17 @@ async function pollOnce(): Promise<void> {
   const rows = await outboxRepository.findUnpublished(BATCH_SIZE);
   for (const row of rows) {
     try {
+      // Defense-in-depth: this row was already validated at construction
+      // time (see order.service.ts), but revalidating right at the
+      // publish boundary catches anything that slipped past that —
+      // corruption, a future code path that writes to outbox_events
+      // without going through the validated one, etc. A real contract
+      // violation here (vs. a RabbitMQ blip) is a bug, not something a
+      // retry will ever fix, so it's logged at error level below rather
+      // than the routine warn used for connectivity failures.
+      const payload = row.payload as Record<string, unknown>;
+      validateEvent(row.routingKey, payload.schemaVersion as number, payload);
+
       channel.publish(EXCHANGE, row.routingKey, Buffer.from(JSON.stringify(row.payload)), {
         contentType: 'application/json',
         persistent: true,
@@ -50,10 +62,17 @@ async function pollOnce(): Promise<void> {
       );
     } catch (err) {
       await outboxRepository.recordFailedAttempt(row.id, (err as Error).message);
-      logger.warn(
-        { outboxId: row.id, eventId: row.eventId, err: (err as Error).message },
-        'outbox publish attempt failed, will retry next poll cycle'
-      );
+      if (err instanceof SchemaContractViolationError) {
+        logger.error(
+          { outboxId: row.id, eventId: row.eventId, err: err.message },
+          'outbox row failed schema contract validation — will keep retrying, but this will not fix itself'
+        );
+      } else {
+        logger.warn(
+          { outboxId: row.id, eventId: row.eventId, err: (err as Error).message },
+          'outbox publish attempt failed, will retry next poll cycle'
+        );
+      }
     }
   }
 }

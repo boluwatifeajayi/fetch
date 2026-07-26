@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import aio_pika
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
-from app.core import inbox, messaging, poison_metrics
+from app.core import inbox, messaging, poison_metrics, schema_validator
 from app.core.config import settings
 from app.core.event_versioning import NormalizedOrderCreated, parse_order_created
 from app.core.exceptions import ConflictError, NotFoundError
@@ -87,6 +87,22 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, TRANSIENT_EXCEPTION_TYPES)
 
 
+def _validate_contract(event: dict, routing_key: str) -> None:
+    """Defense-in-depth: validates the raw event against its shared JSON
+    Schema contract (see app/core/schema_validator.py) — independent of
+    whatever ad-hoc field checks a handler also does below, in case
+    another producer bypasses its own validation or an older service is
+    still running. Wraps SchemaContractViolationError as
+    SchemaViolationError so a contract breach flows through the exact
+    same poison-message machinery (DLQ, inbox FAILED) as any other
+    malformed event, with no new failure path to build."""
+    schema_version = event.get("schemaVersion", 1)
+    try:
+        schema_validator.validate_event(routing_key, schema_version, event)
+    except schema_validator.SchemaContractViolationError as exc:
+        raise SchemaViolationError(str(exc)) from exc
+
+
 def _charge_transactionally(
     event: dict, event_id: str, routing_key: str
 ) -> tuple[str, object | None, NormalizedOrderCreated | None]:
@@ -111,6 +127,7 @@ def _charge_transactionally(
         if outcome is inbox.ClaimOutcome.DUPLICATE:
             return "duplicate", None, None
 
+        _validate_contract(event, routing_key)
         parsed = parse_order_created(event)
 
         if parsed.amount <= 0:
@@ -212,6 +229,8 @@ def _refund_transactionally(event: dict, event_id: str, routing_key: str) -> tup
         outcome = inbox.claim(db, event_id, routing_key, event)
         if outcome is inbox.ClaimOutcome.DUPLICATE:
             return "duplicate", None
+
+        _validate_contract(event, routing_key)
 
         try:
             order_id = event["orderId"]

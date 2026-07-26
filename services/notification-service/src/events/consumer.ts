@@ -2,6 +2,7 @@ import amqp, { Channel, ConsumeMessage, RecoveringChannelModel } from 'amqplib';
 import { logger } from '../config/logger.js';
 import { dispatchNotification } from '../services/notification.service.js';
 import { parseOrderCreated } from './order-created.parser.js';
+import { validateEvent } from './schema-validator.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -54,6 +55,16 @@ function handleMessage(msg: ConsumeMessage, channel: Channel): void {
 
   try {
     log.info({ orderId: event.orderId, routingKey }, `received ${routingKey} event`);
+
+    // Defense-in-depth: validates against the shared JSON Schema
+    // contract before this service does anything with the event, in
+    // case order-service's own pre-publish validation was bypassed or
+    // an older producer is still running. This service has no DLQ/inbox
+    // machinery (unlike payment-service) — a contract violation is
+    // caught by the same catch block below as any other processing
+    // failure and the message is dropped, not acted on.
+    const schemaVersion = (event.schemaVersion as number | undefined) ?? 1;
+    validateEvent(routingKey, schemaVersion, event);
 
     if (routingKey === 'order.created') {
       // order.created is versioned (see order-created.parser.ts) —

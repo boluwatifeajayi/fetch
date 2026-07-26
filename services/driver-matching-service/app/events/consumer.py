@@ -4,7 +4,7 @@ import logging
 
 import aio_pika
 
-from app.core import messaging
+from app.core import messaging, schema_validator
 from app.core.config import settings
 from app.core.exceptions import ConflictError
 from app.core.logging import request_id_var
@@ -80,6 +80,21 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
         request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
         token = request_id_var.set(request_id)
         try:
+            # Defense-in-depth: validates against the shared JSON Schema
+            # contract before doing anything with this event, in case the
+            # producer's own pre-publish validation was bypassed or an
+            # older service is still running. No DLQ/poison machinery in
+            # this service (unlike payment-service) — a contract
+            # violation here is treated the same as an unparseable
+            # message: logged and dropped, not acted on.
+            try:
+                schema_validator.validate_event(
+                    message.routing_key, event.get("schemaVersion", 1), event
+                )
+            except schema_validator.SchemaContractViolationError as exc:
+                logger.error(f"event failed schema contract validation, dropping: {exc}")
+                return
+
             if message.routing_key == "payment.succeeded":
                 logger.info(f"received payment.succeeded for order {event.get('orderId')}")
                 await _handle_payment_succeeded(event, request_id)

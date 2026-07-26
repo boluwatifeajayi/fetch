@@ -4,6 +4,8 @@ import uuid
 
 import aio_pika
 
+from app.core import schema_validator
+
 logger = logging.getLogger(__name__)
 
 # Shared by every service in the saga (order, payment, driver-matching,
@@ -55,8 +57,13 @@ async def publish_event(routing_key: str, payload: dict, request_id: str) -> Non
     if _exchange is None:
         logger.warning(f"RabbitMQ not connected, skipping publish of {routing_key} (eventId={event_id})")
         return
+    body = {**payload, "eventId": event_id, "producer": PRODUCER, "schemaVersion": SCHEMA_VERSION}
     try:
-        body = {**payload, "eventId": event_id, "producer": PRODUCER, "schemaVersion": SCHEMA_VERSION}
+        schema_validator.validate_event(routing_key, SCHEMA_VERSION, body)
+    except schema_validator.SchemaContractViolationError as exc:
+        logger.error(f"refusing to publish {routing_key} (eventId={event_id}): {exc}")
+        return
+    try:
         message = aio_pika.Message(
             body=json.dumps(body).encode(),
             content_type="application/json",

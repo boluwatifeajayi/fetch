@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "order.created.v1.schema.json",
+  "title": "order.created v1",
+  "description": "Deprecated as of schemaVersion 2 (see order.created.v2.schema.json) — totalAmount was a bare string, implicitly USD. Still accepted by consumers for backward compatibility; no longer produced by order-service.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["orderId", "userId", "restaurantId", "totalAmount", "requestId", "eventId", "producer", "schemaVersion"],
+  "properties": {
+    "orderId": { "type": "string", "minLength": 1 },
+    "userId": { "type": "string", "minLength": 1 },
+    "restaurantId": { "type": "string", "minLength": 1 },
+    "totalAmount": { "type": "string", "pattern": "^\\d+(\\.\\d{1,2})?$" },
+    "requestId": { "type": "string", "minLength": 1 },
+    "eventId": { "type": "string", "minLength": 1 },
+    "producer": { "type": "string", "minLength": 1 },
+    "schemaVersion": { "const": 1 }
+  }
+}
