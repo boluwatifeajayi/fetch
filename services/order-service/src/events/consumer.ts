@@ -6,6 +6,7 @@ import { EXCHANGE } from './publisher.js';
 import { publishOrderConfirmed, publishOrderCancelled } from './publisher.js';
 import * as orderService from '../services/order.service.js';
 import { InboxRepository } from '../repositories/inbox.repository.js';
+import { validateEvent } from './schema-validator.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 const QUEUE = 'order-service.saga-events';
@@ -55,6 +56,17 @@ async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<voi
       channel.ack(msg);
       return;
     }
+
+    // Defense-in-depth: validates against the shared JSON Schema
+    // contract, independent of whatever this handler goes on to assume
+    // about the event's shape — in case another producer bypasses its
+    // own validation or an older service is still running. Deliberately
+    // after inboxRepository.claim() above, not before: a contract
+    // violation still needs to leave an inbox row behind (see
+    // inboxRepository.fail() in the catch block below), the same lesson
+    // learned validating order.created's schema version in payment-service.
+    const schemaVersion = ((event as Record<string, unknown>).schemaVersion as number | undefined) ?? 1;
+    validateEvent(routingKey, schemaVersion, event);
 
     if (routingKey === 'driver.assigned') {
       log.info({ orderId: event.orderId }, 'driver assigned — confirming order');

@@ -172,6 +172,28 @@ The change is deliberately not a cosmetic rename — `totalAmount` (a bare strin
 - **Unsupported versions are poison, not silent failures**: an event with a `schemaVersion` neither parser recognizes raises `SchemaViolationError`, gets dead-lettered with full diagnostics, and leaves a `FAILED` row in `inbox_events` — verified live with a synthetic `schemaVersion: 99` event.
 - **Deprecating v1 cleanly**: once the `order.created v1` warning stops appearing in production logs for a full deployment cycle, delete `_parse_v1`/`parseV1` and the `version == 1` entry in each parser's dispatch table — nothing else in either consumer needs to change. Until then, any producer still on v1 keeps working exactly as before.
 
+### Message Contracts
+
+Schema versioning (above) says *which shape* an event claims to be; message contracts say *whether it actually is*. Every event's shape is defined once, as a JSON Schema file in **`/shared/events`** at the repo root — the single source of truth every service validates against, Node and Python alike, instead of each service carrying its own idea of what `order.created` looks like:
+
+```
+shared/events/
+  order.created.v1.schema.json          order.created.v2.schema.json
+  payment.succeeded.v1.schema.json      payment.refunded.v1.schema.json
+  driver.assigned.v1.schema.json        driver.assignment_failed.v1.schema.json
+  order.confirmed.v1.schema.json        order.cancelled.v1.schema.json
+```
+
+```
+Build Event → Validate Against Schema → Valid? → YES → Publish
+                                              → NO  → Reject, log, never publish
+```
+
+- **Producer-side, fail-fast**: every publish path in the system validates the fully-built event (including `eventId`/`producer`/`schemaVersion`) against its schema *before* anything goes out — `messaging.py`'s `publish_event()` (payment-service, driver-matching-service) and `publisher.ts`'s `publish()` (order-service) reject and log an error instead of publishing. `order.created` is the one exception to "validate inside the generic publish helper," since it doesn't go through one at all (see the Outbox pattern above) — it's validated at construction time in `order.service.ts`, before the order-creation request ever reaches Postgres, *and* revalidated defensively in the outbox-publisher right before the actual RabbitMQ publish.
+- **Consumer-side, defense-in-depth**: every consumer (payment-service, driver-matching-service, order-service, notification-service) also validates what it receives, independent of whatever the producer already checked — "in case another producer bypasses validation or an older service is still running." payment-service and order-service already classify malformed events as poison (see Reliability above); a contract violation there is simply a new source of `SchemaViolationError`, flowing through the exact same DLQ/inbox-`FAILED` machinery as any other malformed event, no new failure path needed. driver-matching-service and notification-service have no DLQ — a contract violation there is logged and the message dropped, same as an unparseable one already was.
+- **Validators**: [ajv](https://ajv.js.org/) (Node, `src/events/schema-validator.ts`) and [jsonschema](https://python-jsonschema.readthedocs.io/) (Python, `app/core/schema_validator.py`) — one small module per service (not shared code, same convention, same underlying schema files), each keeping its own `routingKey -> schemaVersion -> schema file` index for only the events that service actually publishes or consumes. Every schema sets `additionalProperties: false`, so an unexpected extra field is a violation too, not just a missing or mistyped one.
+- **Verified live**: publishing each of a missing required field, a wrong type, an invalid currency code, and an unrecognized `schemaVersion` through the real producer functions (both languages) was rejected before RabbitMQ ever saw it — queue depths stayed at zero throughout. Publishing a malformed event directly to RabbitMQ (bypassing producer validation entirely, simulating a non-compliant producer) was still caught consumer-side, dead-lettered, and left a `FAILED` `inbox_events` row. A correctly formed order was then placed through the real API and still flowed through the entire saga to `CONFIRMED`.
+
 ---
 
 ## Service Architecture
@@ -305,6 +327,10 @@ fetch/
 │   ├── payment-service/         # Python/FastAPI — :3005 (saga consumer+publisher)
 │   └── notification-service/    # Node/TS — :3006 (saga consumer)
 ├── gateway/                     # API Gateway — :3000
+├── shared/
+│   └── events/                  # JSON Schema message contracts — single source of truth
+│                                 # for every event's shape, validated by both Node (ajv)
+│                                 # and Python (jsonschema) services
 ├── infra/
 │   └── postgres/
 │       └── init.sql             # Per-service DB and user setup
