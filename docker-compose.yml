@@ -51,6 +51,34 @@ services:
       - "5672:5672"   # AMQP
       - "15672:15672" # management UI (guest/guest)
 
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    container_name: fetch-jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686" # UI
+    # Deliberately not exposing Jaeger's own OTLP ports (4317/4318) to the
+    # host or the rest of the network — every service sends to the
+    # Collector, never straight to Jaeger. Jaeger's OTLP receiver here is
+    # for the Collector's exporter alone (see otel-collector-config.yaml),
+    # reached over the docker network as jaeger:4317.
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.110.0
+    container_name: fetch-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./infra/otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml
+    ports:
+      - "4317:4317"   # OTLP gRPC — what every service's exporter sends to
+      - "4318:4318"   # OTLP HTTP
+      - "13133:13133" # health check extension, polled by start.sh
+    depends_on:
+      - jaeger
+
   restaurant-service:
     build: ./services/restaurant-service
     container_name: fetch-restaurant-service

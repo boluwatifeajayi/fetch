@@ -3,8 +3,11 @@ import logging
 import uuid
 
 import aio_pika
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, StatusCode
 
 from app.core import schema_validator
+from app.core.tracing import propagator, tracer
 
 logger = logging.getLogger(__name__)
 
@@ -63,14 +66,30 @@ async def publish_event(routing_key: str, payload: dict, request_id: str) -> Non
     except schema_validator.SchemaContractViolationError as exc:
         logger.error(f"refusing to publish {routing_key} (eventId={event_id}): {exc}")
         return
+    # This runs synchronously inside whatever handler called it, which
+    # already has a live active span (the consumer span that reacted to
+    # payment.succeeded — see events/consumer.py). This span becomes its
+    # child, and its own context is what gets injected into the outgoing
+    # message headers for the next consumer downstream.
+    span = tracer.start_span(
+        f"publish {routing_key}",
+        kind=SpanKind.PRODUCER,
+        attributes={"messaging.system": "rabbitmq", "messaging.destination": routing_key, "event.id": event_id},
+    )
     try:
+        headers = {"x-request-id": request_id}
+        propagator.inject(headers, context=trace.set_span_in_context(span))
         message = aio_pika.Message(
             body=json.dumps(body).encode(),
             content_type="application/json",
             delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            headers={"x-request-id": request_id},
+            headers=headers,
         )
         await _exchange.publish(message, routing_key=routing_key)
         logger.info(f"published {routing_key} for order {payload.get('orderId')} (eventId={event_id})")
     except Exception as exc:
+        span.record_exception(exc)
+        span.set_status(StatusCode.ERROR)
         logger.warning(f"failed to publish {routing_key} (eventId={event_id}): {exc}")
+    finally:
+        span.end()

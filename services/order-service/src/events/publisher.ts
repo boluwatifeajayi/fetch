@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
+import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { logger } from '../config/logger.js';
 import { validateEvent } from './schema-validator.js';
+import { tracer } from '../config/tracing.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -100,15 +102,33 @@ function publish(routingKey: string, orderId: string, payload: object, requestId
     logger.error({ routingKey, orderId, eventId, err: (err as Error).message }, `refusing to publish ${routingKey}`);
     return;
   }
+
+  // Unlike order.created (published later, from a different process, by
+  // the outbox-publisher — see poller.ts), this runs synchronously
+  // inside whatever handler called it, which already has a live active
+  // span (the consumer span that reacted to driver.assigned/
+  // payment.refunded — see consumer.ts). This span becomes its child,
+  // and its own context is what gets injected into the outgoing message
+  // headers for the next consumer downstream.
+  const span = tracer.startSpan(`publish ${routingKey}`, {
+    kind: SpanKind.PRODUCER,
+    attributes: { 'messaging.system': 'rabbitmq', 'messaging.destination': routingKey, 'event.id': eventId },
+  });
   try {
+    const headers: Record<string, string> = { 'x-request-id': requestId };
+    propagation.inject(trace.setSpan(context.active(), span), headers);
     channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(body)), {
       contentType: 'application/json',
       persistent: true,
-      headers: { 'x-request-id': requestId },
+      headers,
     });
     logger.info({ routingKey, orderId, eventId, requestId }, `published ${routingKey}`);
   } catch (err) {
+    span.recordException(err as Error);
+    span.setStatus({ code: SpanStatusCode.ERROR });
     logger.warn({ routingKey, orderId, eventId, err: (err as Error).message }, `failed to publish ${routingKey}`);
+  } finally {
+    span.end();
   }
 }
 

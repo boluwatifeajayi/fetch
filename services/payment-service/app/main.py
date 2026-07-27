@@ -5,10 +5,13 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+# Must be imported before anything that might create a span — the global
+# TracerProvider needs to exist first.
+from app.core import tracing  # noqa: F401
 from app.api import diagnostics, health, payments
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
-from app.core.middleware import RequestIdMiddleware
+from app.core.middleware import RequestIdMiddleware, TracingMiddleware
 from app.events.consumer import start_consumer
 
 logger = configure_logging("payment-service")
@@ -37,9 +40,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(TracingMiddleware)
 # Starlette wraps middleware in reverse registration order, so the last one
 # added is outermost — RequestIdMiddleware must be added last so the
-# contextvar it sets is visible to everything inside it (CORS included).
+# contextvar it sets is visible to everything inside it (CORS and
+# TracingMiddleware included — TracingMiddleware reads request_id_var
+# into its span's attributes, which only works because RequestIdMiddleware
+# is still outside it).
 app.add_middleware(RequestIdMiddleware)
 
 

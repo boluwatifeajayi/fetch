@@ -3,11 +3,15 @@ import json
 import logging
 
 import aio_pika
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, StatusCode
 
 from app.core import messaging, schema_validator
 from app.core.config import settings
 from app.core.exceptions import ConflictError
 from app.core.logging import request_id_var
+from app.core.tracing import propagator, tracer
 from app.db.session import SessionLocal
 from app.schemas.assignment import AssignmentCreate
 from app.services import assignment_service
@@ -22,6 +26,16 @@ async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
     try:
         order_id = event["orderId"]
         data = AssignmentCreate(order_id=order_id)
+        # Started in the async function (not inside create_assignment
+        # itself) so its context can be attached before dispatching to
+        # the thread — asyncio.to_thread propagates contextvars into the
+        # worker thread automatically, which is what lets this become the
+        # active span for the DB write that happens there.
+        db_span = tracer.start_span(
+            "db.assignment.create",
+            attributes={"db.system": "postgresql", "db.operation": "INSERT", "order.id": order_id},
+        )
+        db_token = otel_context.attach(trace.set_span_in_context(db_span))
         try:
             # assignment_service.* is sync SQLAlchemy — run off the event
             # loop so one slow DB call can't stall every other message/
@@ -44,6 +58,9 @@ async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
                 request_id,
             )
             return
+        finally:
+            otel_context.detach(db_token)
+            db_span.end()
 
         await messaging.publish_event(
             "driver.assigned",
@@ -79,6 +96,19 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
 
         request_id = (message.headers or {}).get("x-request-id") or event.get("requestId", "unknown")
         token = request_id_var.set(request_id)
+
+        # The publisher's span (see messaging.py's publish_event) is what
+        # put a traceparent on this message's headers — extracting it
+        # here and starting this span as its child is what keeps this
+        # one continuous trace across the async gap RabbitMQ sits in.
+        parent_context = propagator.extract(dict(message.headers or {}))
+        span = tracer.start_span(
+            f"process {message.routing_key}",
+            context=parent_context,
+            kind=SpanKind.CONSUMER,
+            attributes={"messaging.system": "rabbitmq", "messaging.destination": message.routing_key},
+        )
+        otel_token = otel_context.attach(trace.set_span_in_context(span, parent_context))
         try:
             # Defense-in-depth: validates against the shared JSON Schema
             # contract before doing anything with this event, in case the
@@ -92,6 +122,7 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
                     message.routing_key, event.get("schemaVersion", 1), event
                 )
             except schema_validator.SchemaContractViolationError as exc:
+                span.set_status(StatusCode.ERROR)
                 logger.error(f"event failed schema contract validation, dropping: {exc}")
                 return
 
@@ -102,6 +133,8 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
                 logger.warning(f"unhandled saga event routing key: {message.routing_key}")
         finally:
             request_id_var.reset(token)
+            otel_context.detach(otel_token)
+            span.end()
 
 
 async def start_consumer() -> None:

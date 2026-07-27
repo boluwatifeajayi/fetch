@@ -7,6 +7,7 @@ import type { OrderStatus } from '@prisma/client';
 import type { Logger } from 'pino';
 import { randomUUID } from 'node:crypto';
 import { createId } from '@paralleldrive/cuid2';
+import { context, propagation } from '@opentelemetry/api';
 import { OrderRepository } from '../repositories/order.repository.js';
 import * as restaurantClient from '../clients/restaurant.client.js';
 import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
@@ -102,6 +103,17 @@ export async function createOrder(
   // doomed event.
   validateEvent('order.created', outboxPayload.schemaVersion, outboxPayload);
 
+  // Captured now, not published now: this HTTP request's span will be
+  // long finished by the time the outbox-publisher process actually
+  // sends this event, possibly seconds later in a different OS process —
+  // there's no live context left to inject from at that point. Stored on
+  // the row itself (traceContext, NOT inside payload — see that field's
+  // doc comment in schema.prisma) so poller.ts can reconstruct which
+  // trace this event belongs to and keep the chain unbroken across the
+  // async gap.
+  const traceContext: Record<string, string> = {};
+  propagation.inject(context.active(), traceContext);
+
   // Transactional outbox: the Order/OrderItem rows and the OutboxEvent
   // row commit together or not at all — see order.repository.ts. No
   // direct RabbitMQ publish here anymore; a separate outbox-publisher
@@ -111,7 +123,7 @@ export async function createOrder(
   // if RabbitMQ is completely unreachable at the moment of creation.
   const order = await orderRepository.create(
     { id: orderId, userId, restaurantId, totalAmount, items: orderItems },
-    { eventId, routingKey: 'order.created', payload: outboxPayload, requestId }
+    { eventId, routingKey: 'order.created', payload: outboxPayload, requestId, traceContext }
   );
   log.info(
     { orderId: order.id, totalAmount: totalAmount.toString(), eventId },

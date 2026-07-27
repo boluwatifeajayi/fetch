@@ -82,6 +82,46 @@ Every service logs structured JSON instead of `console.log`/print statements:
 - **Node** (gateway, auth, order, notification): [Pino](https://github.com/pinojs/pino), with a request-scoped child logger (`req.log`) bound to the current `requestId`.
 - **Python** (restaurant, driver-matching, payment): stdlib `logging` with a custom JSON formatter, backed by a `contextvars.ContextVar` set per-request/per-message so any `logging.getLogger(__name__).info(...)` anywhere in the call stack picks up the right `requestId` automatically.
 
+`requestId` answers "which log lines belong to this request" by grepping a string. It doesn't answer "how long did each step take, in what order, with what parent/child relationship" — that's what distributed tracing (below) is for.
+
+### Distributed Tracing (OpenTelemetry)
+
+Every service (gateway, order-service, payment-service, driver-matching-service, notification-service, and order-service's outbox-publisher as its own node) exports [OpenTelemetry](https://opentelemetry.io/) spans over OTLP/HTTP to a **Collector**, which forwards them to **Jaeger**:
+
+```
+services (host) --OTLP/HTTP:4318--> otel-collector --OTLP/gRPC:4317--> jaeger --UI:16686
+```
+
+Both run in `docker-compose.yml` alongside Postgres/Redis/RabbitMQ, brought up by `start.sh`. Jaeger's UI is at **http://localhost:16686**.
+
+**Deliberately no auto-instrumentation.** `@opentelemetry/auto-instrumentations-node` and `opentelemetry-instrumentation-fastapi`/`-sqlalchemy` exist and would cover HTTP/DB spans with near-zero code, but this codebase runs real ESM (`"type": "module"` everywhere) where require-patching auto-instrumentation is fragile and version-sensitive, and — same reasoning already applied to the retry/backoff helper — the point of this project is understanding what's actually happening, not flipping on a black box. Every span here (HTTP handlers, RabbitMQ publish/consume, the specific DB writes on the order-lifecycle path) is created explicitly:
+
+- **HTTP**: a small Express/Starlette middleware in every service starts a span per request, extracting any incoming `traceparent` header first so it becomes a *child* span rather than a new root — except the gateway, which deliberately never extracts (every request hitting the edge of the system starts a fresh trace).
+- **RabbitMQ**: every `publish_event()`/`publish()` call injects the current span's W3C `traceparent` into the AMQP message headers (alongside the existing `x-request-id` header); every consumer extracts it back out and starts its own span as that span's child. This is what turns "five separate processes reacting to messages" into one continuous trace in Jaeger, instead of five disconnected ones.
+- **The Outbox pattern's async gap**: `order.created` doesn't publish from a live span — it's written to `outbox_events` and picked up later, possibly seconds later, by a completely different OS process (the outbox-publisher) with no span left to inject from. The fix: `order.service.ts` captures the *current* trace context into a new `traceContext` column on `OutboxEvent` at construction time (deliberately not inside `payload` — that's published byte-for-byte and schema-validated with `additionalProperties: false`; trace context is transport metadata, same category as the `x-request-id` header). `poller.ts` reads it back out at actual-publish time, extracts it as the parent context, and injects its *own* span's context into the outgoing AMQP headers. This is the one part of the whole feature worth calling out — reconstructing a trace across a process boundary *and* a real time gap via a database column, not just an in-memory context.
+- **Database**: spans wrap the specific writes on the order-lifecycle path — order-service's `Order`+`OutboxEvent` transaction, payment-service's transaction/refund writes, driver-matching-service's assignment write — not every query in every service.
+
+**Verified live**: placed a real order through the gateway and queried Jaeger's API for the resulting trace. One `traceID` contained every hop with the exact expected parent/child hierarchy:
+
+```
+gateway: POST /orders (root)
+└─ order-service: POST /orders
+   ├─ order-service: db.order.create
+   └─ order-service-outbox-publisher: outbox publish order.created
+      ├─ payment-service: process order.created
+      │  ├─ payment-service: db.transaction.create
+      │  └─ payment-service: publish payment.succeeded
+      │     └─ driver-matching-service: process payment.succeeded
+      │        ├─ driver-matching-service: db.assignment.create
+      │        └─ driver-matching-service: publish driver.assigned
+      │           └─ order-service: process driver.assigned
+      │              └─ order-service: publish order.confirmed
+      │                 └─ notification-service: process order.confirmed
+      └─ notification-service: process order.created   (parallel consumer of the same event)
+```
+
+Every span carries the attributes you'd want to click into: `order.id`/`event.id`, `messaging.destination`, `db.operation`, HTTP method/route/status — confirmed directly against Jaeger's API, not just assumed from the code.
+
 ### Resilience: timeouts, retries, circuit breaker
 
 The one real synchronous inter-service call in the system — **order-service → restaurant-service**, checking menu item availability/price when placing an order — is wrapped in two layers, in this order:
@@ -277,9 +317,9 @@ From the repo root:
 ./start.sh
 ```
 
-This does the whole sequence for you: starts Postgres/Redis/RabbitMQ via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
+This does the whole sequence for you: starts Postgres/Redis/RabbitMQ/Jaeger/the OTel Collector via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
 
-Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`).
+Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`.
 
 ### Running a single service manually
 
@@ -332,8 +372,10 @@ fetch/
 │                                 # for every event's shape, validated by both Node (ajv)
 │                                 # and Python (jsonschema) services
 ├── infra/
-│   └── postgres/
-│       └── init.sql             # Per-service DB and user setup
+│   ├── postgres/
+│   │   └── init.sql             # Per-service DB and user setup
+│   └── otel/
+│       └── otel-collector-config.yaml  # OTLP receiver -> Jaeger exporter
 ├── .github/
 │   └── workflows/               # Per-service CI (path-filtered)
 ├── docker-compose.yml           # Postgres, Redis, RabbitMQ, and 5 of 6 app services

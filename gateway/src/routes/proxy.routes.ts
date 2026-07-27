@@ -1,5 +1,6 @@
 import { Router, Request as ExpressRequest } from 'express';
 import { createProxyMiddleware } from 'http-proxy-middleware';
+import { context, propagation } from '@opentelemetry/api';
 import { config } from '../config/index.js';
 
 const router = Router();
@@ -38,6 +39,18 @@ for (const { path, target, name } of services) {
           // the one line that makes request-id propagation self-evident
           // here rather than an implicit side effect of header copying.
           proxyReq.setHeader('X-Request-ID', (req as ExpressRequest).requestId);
+
+          // Injects the active span's context (set by tracingMiddleware,
+          // still active here since AsyncLocalStorage-based context
+          // propagates through the proxy library's async internals) as a
+          // W3C traceparent header — this is what makes the downstream
+          // service's root span a CHILD of this gateway request's span,
+          // one continuous trace instead of two disconnected ones.
+          const carrier: Record<string, string> = {};
+          propagation.inject(context.active(), carrier);
+          for (const [key, value] of Object.entries(carrier)) {
+            proxyReq.setHeader(key, value);
+          }
         },
         proxyRes: (proxyRes, req) => {
           const start = (req as { _proxyStart?: number })._proxyStart ?? Date.now();

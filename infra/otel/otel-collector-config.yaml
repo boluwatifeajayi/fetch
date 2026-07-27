@@ -1,0 +1,38 @@
+# Every service in Fetch sends its spans here (OTLP, localhost:4317/4318
+# from the host since services run outside Docker via start.sh) rather
+# than straight to Jaeger — the Collector is the thing that could later
+# fan the same stream out to a second backend (metrics, a SaaS vendor,
+# a sampling processor) without touching a single service's code. For
+# now it does exactly one thing: receive OTLP, batch it, forward it to
+# Jaeger's own OTLP receiver.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  otlp:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+# Gives start.sh a plain HTTP endpoint to poll instead of guessing how
+# long OTLP startup takes — same "wait_for_http" pattern already used for
+# every other service in this project.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp]

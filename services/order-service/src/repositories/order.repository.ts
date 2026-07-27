@@ -7,6 +7,8 @@ import pkg from "@prisma/client";
 const { PrismaClient } = pkg;
 import type { OrderStatus, Prisma } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { context, trace, SpanKind, SpanStatusCode } from "@opentelemetry/api";
+import { tracer } from "../config/tracing.js";
 
 // Prisma 7 requires an explicit driver adapter (no more implicit
 // env-var URL reading at construction time).
@@ -25,6 +27,10 @@ export interface CreateOutboxEventInput {
   routingKey: string;
   payload: Prisma.InputJsonValue;
   requestId: string;
+  // Captured by order.service.ts at construction time, read back out by
+  // the outbox-publisher (src/outbox/poller.ts) at actual-publish time —
+  // see the traceContext field's own doc comment in schema.prisma.
+  traceContext?: Prisma.InputJsonValue;
 }
 
 export class OrderRepository {
@@ -43,21 +49,35 @@ export class OrderRepository {
     },
     outboxEvent: CreateOutboxEventInput
   ) {
-    return prisma.$transaction(async (tx) => {
-      const order = await tx.order.create({
-        data: {
-          id: data.id,
-          userId: data.userId,
-          restaurantId: data.restaurantId,
-          totalAmount: data.totalAmount,
-          items: {
-            create: data.items,
-          },
-        },
-        include: { items: true },
-      });
-      await tx.outboxEvent.create({ data: outboxEvent });
-      return order;
+    const span = tracer.startSpan("db.order.create", {
+      kind: SpanKind.CLIENT,
+      attributes: { "db.system": "postgresql", "db.operation": "INSERT", "order.id": data.id },
+    });
+    return context.with(trace.setSpan(context.active(), span), async () => {
+      try {
+        return await prisma.$transaction(async (tx) => {
+          const order = await tx.order.create({
+            data: {
+              id: data.id,
+              userId: data.userId,
+              restaurantId: data.restaurantId,
+              totalAmount: data.totalAmount,
+              items: {
+                create: data.items,
+              },
+            },
+            include: { items: true },
+          });
+          await tx.outboxEvent.create({ data: outboxEvent });
+          return order;
+        });
+      } catch (err) {
+        span.recordException(err as Error);
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        throw err;
+      } finally {
+        span.end();
+      }
     });
   }
 
