@@ -5,9 +5,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api import health, menu_items, restaurants
+from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
-from app.core.middleware import RequestIdMiddleware
+from app.core.middleware import BodySizeLimitMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware
 from app.core.security import load_public_key
 
 logger = configure_logging("restaurant-service")
@@ -30,11 +31,19 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # An explicit allowlist, not "*" — allow_origins=["*"] combined with
+    # allow_credentials=True is a known-invalid combination per the CORS
+    # spec (browsers reject a literal wildcard when credentials are
+    # allowed), and Starlette used to paper over that by reflecting
+    # whatever Origin the request sent instead — which is "trust every
+    # origin" with extra steps, not real access control.
+    allow_origins=settings.cors_allowed_origins_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 # Starlette wraps middleware in reverse registration order, so the last one
 # added is outermost — RequestIdMiddleware must be added last so the
 # contextvar it sets is visible to everything inside it (CORS included).

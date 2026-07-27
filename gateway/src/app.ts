@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import healthRoutes from './routes/health.routes.js';
 import proxyRoutes from './routes/proxy.routes.js';
+import { corsOptions } from './config/cors-options.js';
 import { requestId } from './middleware/request-id.js';
 import { tracingMiddleware } from './middleware/tracing.js';
 import { metricsMiddleware } from './middleware/metrics.js';
@@ -12,10 +13,15 @@ import { errorHandler } from './middleware/error-handler.js';
 const app: Express = express();
 
 app.use(helmet());
-app.use(cors());
-// Structured JSON access log, replacing morgan — every line carries the
-// same requestId every other service logs for this request.
+// Before cors(): errorHandler (registered at the bottom) assumes
+// req.log always exists — verified live that a rejected CORS request
+// skips straight to error-handling middleware, bypassing everything
+// after it, so if requestId ran after cors() here, a disallowed-origin
+// request would crash errorHandler itself trying to log the rejection
+// (req.log undefined), leaking a raw stack trace with file paths to
+// the client instead of the intended clean error response.
 app.use(requestId);
+app.use(cors(corsOptions));
 // After requestId (uses req.requestId), before the proxy routes (they
 // inject this span's context into the outgoing request).
 app.use(tracingMiddleware);

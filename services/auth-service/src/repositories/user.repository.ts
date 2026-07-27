@@ -1,9 +1,13 @@
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { config } from "../config/index.js";
 
 // Prisma 7 requires an explicit driver adapter (no more implicit
-// env-var URL reading at construction time).
-const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
+// env-var URL reading at construction time). Reads from config, not
+// process.env.DATABASE_URL directly, so a missing/malformed URL is
+// caught by config/index.ts's startup validation instead of surfacing
+// here as an opaque connection error on the first query.
+const adapter = new PrismaPg({ connectionString: config.databaseUrl });
 // Exported so health.service.ts can reuse this exact pool for its
 // readiness ping instead of opening a second connection just to ask
 // "is Postgres up".
