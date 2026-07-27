@@ -1,0 +1,26 @@
+# Applies to any service whose docker-compose build context is the repo
+# root (order-service, payment-service, driver-matching-service,
+# notification-service — needed so their Dockerfiles can reach
+# shared/events; see each Dockerfile's own comment). Docker only honors
+# a .dockerignore at the context root, not next to the Dockerfile — the
+# per-service .dockerignore files still apply to gateway/auth-service/
+# restaurant-service, whose context is still their own directory.
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+.git
+logs
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# RS256 key pair is per-environment and must never end up baked into an
+# image layer — same reasoning as auth-service's own .gitignore/
+# .dockerignore.
+services/auth-service/keys/

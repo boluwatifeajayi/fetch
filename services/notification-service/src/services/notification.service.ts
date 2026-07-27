@@ -4,7 +4,21 @@
 // (and a real queue/worker, not synchronous HTTP) when that's needed.
 
 import type { Logger } from 'pino';
-import { meter } from '../config/metrics.js';
+import { metrics } from '@opentelemetry/api';
+
+// metrics.getMeter() here, not an imported `meter` singleton from
+// config/metrics.js — this module is loaded by BOTH the API process
+// (controllers/notification.controller.ts, for direct POST
+// /notifications) AND the separate worker process via events/
+// consumer.ts (config/metrics-worker.js, service.name
+// "notification-service-worker"). Importing one specific config's
+// pre-bound meter would hardcode the wrong provider whenever this file
+// loads inside the *other* process — setGlobalMeterProvider() is
+// last-write-wins process-wide, so it would silently relabel every
+// metric that process creates afterward, not just this module's own.
+// See order-service's events/schema-validator.ts for the identical
+// pattern and full rationale.
+const meter = metrics.getMeter('notification-service');
 
 const notificationsSentTotal = meter.createCounter('notifications_sent_total', {
   description: 'Notifications successfully sent',

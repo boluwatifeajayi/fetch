@@ -44,10 +44,10 @@ start_node() {
 }
 
 start_python() {
-  local name="$1" dir="$2" port="$3"
+  local name="$1" dir="$2" port="$3" module="${4:-app.main:app}"
   (
     cd "$dir"
-    exec .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port "$port" --reload
+    exec .venv/bin/uvicorn "$module" --host 0.0.0.0 --port "$port" --reload
   ) >>"$LOG_DIR/$name.log" 2>&1 &
   PIDS+=("$!")
   echo "    $name started (pid $!, log: logs/$name.log)"
@@ -153,22 +153,32 @@ for svc in restaurant-service driver-matching-service payment-service; do
 done
 
 echo "==> [5/6] Starting the rest of the backends"
-start_node "order-service" "$ROOT_DIR/services/order-service"
-# Separate process from order-service's HTTP server on purpose — see
-# src/outbox/poller.ts. Started right alongside it since it has no HTTP
-# health endpoint of its own to gate on; it just needs Postgres (already
-# up) and will pick up RabbitMQ whenever it's reachable.
-start_node "order-outbox-publisher" "$ROOT_DIR/services/order-service" outbox-publisher
-start_node "notification-service" "$ROOT_DIR/services/notification-service"
+# Each service below is an API/worker pair: the same codebase, a
+# different entry point/module, running as genuinely separate processes
+# (see the README's "Workers / Process Separation" section) — the API
+# handles HTTP only, the worker owns every piece of async work
+# (RabbitMQ consumers, and for order-service, the outbox publisher too).
+# Neither has any HTTP dependency on the other, so order doesn't matter
+# between a pair, only that Postgres/RabbitMQ (already up) exist first.
+start_node "order-api" "$ROOT_DIR/services/order-service" dev
+start_node "order-worker" "$ROOT_DIR/services/order-service" worker
+start_node "notification-api" "$ROOT_DIR/services/notification-service" dev
+start_node "notification-worker" "$ROOT_DIR/services/notification-service" worker
 start_python "restaurant-service" "$ROOT_DIR/services/restaurant-service" 3002
-start_python "driver-matching-service" "$ROOT_DIR/services/driver-matching-service" 3004
-start_python "payment-service" "$ROOT_DIR/services/payment-service" 3005
+start_python "driver-api" "$ROOT_DIR/services/driver-matching-service" 3004
+start_python "driver-worker" "$ROOT_DIR/services/driver-matching-service" 3014 app.worker_main:app
+start_python "payment-api" "$ROOT_DIR/services/payment-service" 3005
+start_python "payment-worker" "$ROOT_DIR/services/payment-service" 3015 app.worker_main:app
 
 wait_for_http "http://localhost:3002/health/live" "restaurant-service"
-wait_for_http "http://localhost:3003/health/live" "order-service"
-wait_for_http "http://localhost:3004/health/live" "driver-matching-service"
-wait_for_http "http://localhost:3005/health/live" "payment-service"
-wait_for_http "http://localhost:3006/health/live" "notification-service"
+wait_for_http "http://localhost:3003/health/live" "order-api"
+wait_for_http "http://localhost:3013/health/live" "order-worker"
+wait_for_http "http://localhost:3004/health/live" "driver-api"
+wait_for_http "http://localhost:3014/health/live" "driver-worker"
+wait_for_http "http://localhost:3005/health/live" "payment-api"
+wait_for_http "http://localhost:3015/health/live" "payment-worker"
+wait_for_http "http://localhost:3006/health/live" "notification-api"
+wait_for_http "http://localhost:3016/health/live" "notification-worker"
 
 echo "==> [6/6] Starting gateway"
 start_node "gateway" "$ROOT_DIR/gateway"

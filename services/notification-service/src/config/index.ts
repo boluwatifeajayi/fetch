@@ -5,6 +5,10 @@ dotenv.config();
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3006),
+  // The worker process (worker.ts) has no business HTTP surface — this
+  // is just where its own /health/* routes listen, a separate port
+  // since it's a genuinely separate container/process from the API.
+  WORKER_PORT: z.coerce.number().int().positive().default(3016),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   RABBITMQ_URL: z.string().min(1, 'RABBITMQ_URL is required').regex(/^amqps?:\/\//, {
     message: 'RABBITMQ_URL must be an amqp:// or amqps:// connection string',
@@ -24,6 +28,7 @@ function loadConfig() {
   const env = result.data;
   return {
     port: env.PORT,
+    workerPort: env.WORKER_PORT,
     nodeEnv: env.NODE_ENV,
     rabbitmqUrl: env.RABBITMQ_URL,
     corsAllowedOrigins: env.CORS_ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()),

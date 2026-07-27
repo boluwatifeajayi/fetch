@@ -9,8 +9,8 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, StatusCode
 
 from app.core import schema_validator
-from app.core.metrics import meter
-from app.core.tracing import propagator, tracer
+from app.core.metrics_worker import meter
+from app.core.tracing_worker import propagator, tracer
 
 logger = logging.getLogger(__name__)
 

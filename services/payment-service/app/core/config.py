@@ -7,6 +7,10 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     port: int = 3005
+    # The worker process (worker_main.py) has no business HTTP surface —
+    # this is just where its own /health/* routes listen, a separate
+    # port since it's a genuinely separate container/process from the API.
+    worker_port: int = 3015
     host: str = "0.0.0.0"
     env: Literal["development", "production", "test"] = "development"
 

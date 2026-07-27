@@ -1,11 +1,9 @@
-import asyncio
 import time
 from datetime import datetime
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
-from app.core.messaging import is_rabbitmq_connected
 from app.db.session import ping_database
 
 router = APIRouter()
@@ -31,7 +29,7 @@ def _uptime() -> float:
 def get_liveness():
     return {
         "status": "UP",
-        "service": "driver-matching-service",
+        "service": "driver-api",
         "timestamp": datetime.utcnow().isoformat(),
         "uptime": _uptime(),
     }
@@ -42,14 +40,14 @@ def get_startup():
     status = "UP" if _app_started else "STARTING"
     body = {
         "status": status,
-        "service": "driver-matching-service",
+        "service": "driver-api",
         "timestamp": datetime.utcnow().isoformat(),
         "uptime": _uptime(),
     }
     return JSONResponse(status_code=200 if status == "UP" else 503, content=body)
 
 
-def _check_postgres_sync() -> dict:
+def _check_postgres() -> dict:
     start = time.time()
     try:
         ping_database()
@@ -58,27 +56,19 @@ def _check_postgres_sync() -> dict:
         return {"status": "DOWN", "critical": True, "error": str(exc)}
 
 
-async def _check_rabbitmq() -> dict:
-    return (
-        {"status": "UP", "critical": True}
-        if await is_rabbitmq_connected()
-        else {"status": "DOWN", "critical": True, "error": "not connected"}
-    )
-
-
+# No RabbitMQ check here anymore — the API process no longer owns any
+# RabbitMQ connection at all (see worker_main.py): drivers.py/
+# assignments.py's routes are pure Postgres CRUD, and everything that
+# ever touched the broker directly (the saga consumer, publish_event)
+# moved to the worker. Postgres is this process's only real dependency
+# now.
 @router.get("/ready")
-async def get_readiness():
-    # ping_database() is a blocking SQLAlchemy call — offloaded to a
-    # thread so it doesn't stall the event loop this async route runs
-    # directly on. See payment-service's identical-in-spirit health.py.
-    checks = {
-        "postgres": await asyncio.to_thread(_check_postgres_sync),
-        "rabbitmq": await _check_rabbitmq(),
-    }
+def get_readiness():
+    checks = {"postgres": _check_postgres()}
     all_up = all((not c["critical"]) or c["status"] == "UP" for c in checks.values())
     body = {
         "status": "UP" if all_up else "DOWN",
-        "service": "driver-matching-service",
+        "service": "driver-api",
         "timestamp": datetime.utcnow().isoformat(),
         "checks": checks,
     }

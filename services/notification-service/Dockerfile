@@ -1,3 +1,6 @@
+# Build context is the repo root (see docker-compose.yml), not this
+# directory — needed so shared/events (copied into the runner stage
+# below) is reachable at all.
 FROM node:20-alpine AS base
 
 # Install pnpm
@@ -6,13 +9,13 @@ RUN npm install -g pnpm
 WORKDIR /app
 
 # Copy lockfile and package config
-COPY package.json pnpm-lock.yaml* ./
+COPY services/notification-service/package.json services/notification-service/pnpm-lock.yaml* ./
 
 # Install dependencies
 RUN pnpm install
 
 # Copy code
-COPY . .
+COPY services/notification-service/. .
 
 # Build code
 RUN pnpm run build
@@ -34,10 +37,14 @@ WORKDIR /app
 COPY --from=base --chown=node:node /app/package.json ./
 COPY --from=base --chown=node:node /app/node_modules ./node_modules
 COPY --from=base --chown=node:node /app/dist ./dist
+# Message contracts (see src/events/schema-validator.ts) — see
+# order-service's identical-in-spirit Dockerfile for the full rationale.
+COPY --chown=node:node shared/events ./shared/events
 
 EXPOSE 3006
 ENV PORT=3006
 ENV NODE_ENV=production
+ENV SCHEMA_DIR=/app/shared/events
 
 USER node
 CMD ["node", "dist/server.js"]

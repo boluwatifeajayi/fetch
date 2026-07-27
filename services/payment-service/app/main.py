@@ -1,4 +1,12 @@
-import asyncio
+"""The API half of the API/worker split: HTTP only — request
+validation, authentication, business commands, immediate responses.
+Every piece of async work (the saga consumer) now lives in
+worker_main.py, a genuinely separate process — this file owns no
+RabbitMQ connection of any kind. payments.py's routes are pure Postgres
+CRUD; publishing payment.succeeded/failed/refunded is entirely the
+worker's job, reacting to consumed saga events.
+"""
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -9,7 +17,7 @@ from fastapi.responses import JSONResponse
 # global TracerProvider/MeterProvider need to exist first.
 from app.core import tracing  # noqa: F401
 from app.core import metrics  # noqa: F401
-from app.api import diagnostics, health, payments
+from app.api import health, payments
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
@@ -20,17 +28,12 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
     TracingMiddleware,
 )
-from app.events.consumer import start_consumer
 
 logger = configure_logging("payment-service")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Not awaited directly — the HTTP API works independently of
-    # RabbitMQ. This runs as a background task so a slow/unavailable
-    # broker never delays server startup.
-    asyncio.create_task(start_consumer())
     health.mark_started()
     yield
 
@@ -81,4 +84,3 @@ def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
 
 app.include_router(health.router, prefix="/health", tags=["Health"])
 app.include_router(payments.router, prefix="/payments", tags=["Payments"])
-app.include_router(diagnostics.router, prefix="/internal", tags=["Diagnostics"])

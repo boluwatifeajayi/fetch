@@ -19,8 +19,12 @@ import { metrics } from '@opentelemetry/api';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // services/notification-service/src/events -> repo root is 4 levels up
-// (events -> src -> notification-service -> services -> fetch).
-const SCHEMA_DIR = path.resolve(__dirname, '../../../../shared/events');
+// (events -> src -> notification-service -> services -> fetch) — true
+// in local dev, but not inside a Docker image (only this one service's
+// directory gets copied). SCHEMA_DIR lets the Dockerfile override this
+// with wherever it actually staged a copy of shared/events — see
+// order-service's identical-in-spirit module for the full rationale.
+const SCHEMA_DIR = process.env.SCHEMA_DIR || path.resolve(__dirname, '../../../../shared/events');
 
 const ajv = new Ajv({ allErrors: true });
 const compiledValidators = new Map<string, ValidateFunction>();

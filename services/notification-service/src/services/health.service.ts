@@ -1,5 +1,3 @@
-import { isRabbitMQConnected } from '../events/consumer.js';
-
 export interface HealthStatus {
   status: string;
   service: string;
@@ -7,17 +5,11 @@ export interface HealthStatus {
   uptime: number;
 }
 
-export interface DependencyCheck {
-  status: 'UP' | 'DOWN';
-  critical: boolean;
-  error?: string;
-}
-
 export interface ReadinessStatus {
   status: 'UP' | 'DOWN';
   service: string;
   timestamp: string;
-  checks: Record<string, DependencyCheck>;
+  checks: Record<string, never>;
 }
 
 // Flipped once at the bottom of server.ts, after the HTTP listener is
@@ -31,32 +23,27 @@ export function markStarted(): void {
 
 export const checkLiveness = (): HealthStatus => ({
   status: 'UP',
-  service: 'notification-service',
+  service: 'notification-api',
   timestamp: new Date().toISOString(),
   uptime: process.uptime(),
 });
 
 export const checkStartup = (): HealthStatus => ({
   status: appStarted ? 'UP' : 'STARTING',
-  service: 'notification-service',
+  service: 'notification-api',
   timestamp: new Date().toISOString(),
   uptime: process.uptime(),
 });
 
-// No database — notification-service is a pure consumer/dispatcher (see
-// the service inventory in the Health Checks README section) — RabbitMQ
-// is the only dependency worth checking.
-export const checkReadiness = (): ReadinessStatus => {
-  const checks: Record<string, DependencyCheck> = {
-    rabbitmq: isRabbitMQConnected()
-      ? { status: 'UP', critical: true }
-      : { status: 'DOWN', critical: true, error: 'not connected' },
-  };
-  const allUp = Object.values(checks).every((c) => !c.critical || c.status === 'UP');
-  return {
-    status: allUp ? 'UP' : 'DOWN',
-    service: 'notification-service',
-    timestamp: new Date().toISOString(),
-    checks,
-  };
-};
+// No dependency of its own anymore — the API's one route (POST
+// /notifications) calls dispatchNotification() directly, which is pure
+// in-process logic (no DB, no queue). RabbitMQ moved entirely to the
+// worker (see worker.ts) along with the saga consumer that used to live
+// here. Always UP with an empty checks map, same reasoning as gateway's
+// identical-in-spirit health.service.ts.
+export const checkReadiness = (): ReadinessStatus => ({
+  status: 'UP',
+  service: 'notification-api',
+  timestamp: new Date().toISOString(),
+  checks: {},
+});

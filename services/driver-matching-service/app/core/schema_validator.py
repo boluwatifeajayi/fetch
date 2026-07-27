@@ -5,15 +5,22 @@ separate venv), same convention and same underlying schema files.
 """
 
 import json
+import os
 from pathlib import Path
 
 import jsonschema
 
-from app.core.metrics import meter
+from app.core.metrics_worker import meter
 
 # services/driver-matching-service/app/core/schema_validator.py -> repo
-# root is 4 levels up (core -> app -> driver-matching-service -> services -> fetch).
-SCHEMA_DIR = Path(__file__).resolve().parents[4] / "shared" / "events"
+# root is 4 levels up (core -> app -> driver-matching-service ->
+# services -> fetch) — true in local dev, but not inside a Docker image
+# (only this one service's directory gets copied; see payment-service's
+# identical-in-spirit module for the live bug this was verified
+# against). SCHEMA_DIR lets the Dockerfile override this with wherever
+# it actually staged a copy of shared/events.
+_env_schema_dir = os.environ.get("SCHEMA_DIR")
+SCHEMA_DIR = Path(_env_schema_dir) if _env_schema_dir else Path(__file__).resolve().parents[4] / "shared" / "events"
 
 SCHEMA_INDEX: dict[str, dict[int, str]] = {
     "payment.succeeded": {1: "payment.succeeded.v1.schema.json"},

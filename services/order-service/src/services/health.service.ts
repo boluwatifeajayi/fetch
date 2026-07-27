@@ -1,5 +1,4 @@
 import { prisma } from '../repositories/order.repository.js';
-import { isRabbitMQConnected } from '../events/publisher.js';
 
 export interface HealthStatus {
   status: string;
@@ -10,9 +9,6 @@ export interface HealthStatus {
 
 export interface DependencyCheck {
   status: 'UP' | 'DOWN';
-  // Whether this specific dependency being DOWN should flip overall
-  // readiness to DOWN — see the `checkRabbitMQ` comment below for why
-  // this one is true despite the Outbox pattern's own resilience.
   critical: boolean;
   latencyMs?: number;
   error?: string;
@@ -36,14 +32,14 @@ export function markStarted(): void {
 
 export const checkLiveness = (): HealthStatus => ({
   status: 'UP',
-  service: 'order-service',
+  service: 'order-api',
   timestamp: new Date().toISOString(),
   uptime: process.uptime(),
 });
 
 export const checkStartup = (): HealthStatus => ({
   status: appStarted ? 'UP' : 'STARTING',
-  service: 'order-service',
+  service: 'order-api',
   timestamp: new Date().toISOString(),
   uptime: process.uptime(),
 });
@@ -58,27 +54,18 @@ async function checkPostgres(): Promise<DependencyCheck> {
   }
 }
 
-// Marked critical, even though the Outbox pattern means order creation
-// itself survives a broker outage (rows just queue up in outbox_events —
-// see the Outbox section in the README): "not ready" pulls this instance
-// out of the load balancer, which is a reasonable response to "I can't
-// publish or consume saga events right now" even if the write path
-// underneath still technically works.
-function checkRabbitMQ(): DependencyCheck {
-  return isRabbitMQConnected()
-    ? { status: 'UP', critical: true }
-    : { status: 'DOWN', critical: true, error: 'not connected' };
-}
-
+// No RabbitMQ check here anymore — the API process no longer owns any
+// RabbitMQ connection at all (see worker.ts): order creation writes
+// straight to Postgres (order + outbox row, one transaction), and
+// everything that ever touched the broker directly (the saga consumer,
+// order.confirmed/cancelled publishing, the outbox publisher) moved to
+// the worker. Postgres is this process's only real dependency now.
 export async function checkReadiness(): Promise<ReadinessStatus> {
-  const checks = {
-    postgres: await checkPostgres(),
-    rabbitmq: checkRabbitMQ(),
-  };
+  const checks = { postgres: await checkPostgres() };
   const allUp = Object.values(checks).every((c) => !c.critical || c.status === 'UP');
   return {
     status: allUp ? 'UP' : 'DOWN',
-    service: 'order-service',
+    service: 'order-api',
     timestamp: new Date().toISOString(),
     checks,
   };

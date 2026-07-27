@@ -5,22 +5,25 @@ services:
     restart: unless-stopped
     depends_on:
       - restaurant-service
-      - order-service
-      - driver-matching-service
-      - payment-service
-      - notification-service
+      - order-api
+      - driver-api
+      - payment-api
+      - notification-api
       - redis
     environment:
       PORT: 3000
       NODE_ENV: production
       # auth-service isn't containerized in this compose file yet — same
-      # note as restaurant-service/order-service below.
+      # note as restaurant-service/order-api below. The gateway only ever
+      # talks to each service's *-api container — workers have no
+      # business HTTP surface for it to reach (see the *-worker services
+      # below).
       AUTH_SERVICE_URL: http://auth-service:3001
       RESTAURANT_SERVICE_URL: http://restaurant-service:3002
-      ORDER_SERVICE_URL: http://order-service:3003
-      DRIVER_SERVICE_URL: http://driver-matching-service:3004
-      PAYMENT_SERVICE_URL: http://payment-service:3005
-      NOTIFICATION_SERVICE_URL: http://notification-service:3006
+      ORDER_SERVICE_URL: http://order-api:3003
+      DRIVER_SERVICE_URL: http://driver-api:3004
+      PAYMENT_SERVICE_URL: http://payment-api:3005
+      NOTIFICATION_SERVICE_URL: http://notification-api:3006
       # DB 1 — separate keyspace from restaurant-service's cache on DB 0.
       REDIS_URL: redis://redis:6379/1
     ports:
@@ -213,14 +216,21 @@ services:
       retries: 3
       start_period: 10s
 
-  order-service:
-    build: ./services/order-service
-    container_name: fetch-order-service
+  # order-api / order-worker — same image (./services/order-service),
+  # different command. order-api is HTTP only: request validation,
+  # authentication, business commands, immediate responses. Order
+  # creation writes straight to Postgres (order + outbox row, one
+  # transaction) and owns no RabbitMQ connection of any kind.
+  order-api:
+    build:
+      context: .
+      dockerfile: services/order-service/Dockerfile
+    container_name: fetch-order-api
     restart: unless-stopped
+    command: ["node", "dist/server.js"]
     depends_on:
       - postgres
       - restaurant-service
-      - rabbitmq
     environment:
       PORT: 3003
       NODE_ENV: production
@@ -229,6 +239,10 @@ services:
       # note as restaurant-service above.
       AUTH_SERVICE_URL: http://auth-service:3001
       RESTAURANT_SERVICE_URL: http://restaurant-service:3002
+      # order-api never actually connects to RabbitMQ, but config/
+      # index.ts validates this var is present and well-formed at
+      # startup regardless — kept here so that check passes; see
+      # order-worker below for the connection that actually uses it.
       RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3003:3003"
@@ -245,13 +259,56 @@ services:
       retries: 3
       start_period: 10s
 
-  driver-matching-service:
-    build: ./services/driver-matching-service
-    container_name: fetch-driver-matching-service
+  # order-worker owns every piece of async work order-service does: the
+  # saga consumer (driver.assigned/payment.refunded in, order.confirmed/
+  # order.cancelled out) and the outbox publisher (order.created out).
+  # No container_name and no fixed host port — both would break scaling
+  # (`docker compose up -d --scale order-worker=3`); its healthcheck
+  # runs against the container's own localhost regardless of host
+  # port mapping.
+  order-worker:
+    build:
+      context: .
+      dockerfile: services/order-service/Dockerfile
     restart: unless-stopped
+    command: ["node", "dist/worker.js"]
     depends_on:
       - postgres
+      - restaurant-service
       - rabbitmq
+    environment:
+      WORKER_PORT: 3013
+      NODE_ENV: production
+      DATABASE_URL: postgresql://order_user:order_pass@postgres:5432/order_db
+      AUTH_SERVICE_URL: http://auth-service:3001
+      RESTAURANT_SERVICE_URL: http://restaurant-service:3002
+      RABBITMQ_URL: amqp://rabbitmq:5672
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://localhost:3013/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # driver-api / driver-worker — same image (./services/driver-matching-
+  # service), different command. driver-api is pure Postgres CRUD (no
+  # RabbitMQ); driver-worker owns the saga consumer (payment.succeeded
+  # in, driver.assigned/driver.assignment_failed out).
+  driver-api:
+    build:
+      context: .
+      dockerfile: services/driver-matching-service/Dockerfile
+    container_name: fetch-driver-api
+    restart: unless-stopped
+    command: ["sh", "-c", "uvicorn app.main:app --host $$HOST --port $$PORT"]
+    depends_on:
+      - postgres
     environment:
       PORT: 3004
       HOST: 0.0.0.0
@@ -273,13 +330,47 @@ services:
       retries: 3
       start_period: 10s
 
-  payment-service:
-    build: ./services/payment-service
-    container_name: fetch-payment-service
+  driver-worker:
+    build:
+      context: .
+      dockerfile: services/driver-matching-service/Dockerfile
     restart: unless-stopped
+    command: ["sh", "-c", "uvicorn app.worker_main:app --host $$HOST --port $$WORKER_PORT"]
     depends_on:
       - postgres
       - rabbitmq
+    environment:
+      WORKER_PORT: 3014
+      HOST: 0.0.0.0
+      ENV: production
+      DATABASE_URL: postgresql+psycopg://driver_user:driver_pass@postgres:5432/driver_db
+      RABBITMQ_URL: amqp://rabbitmq:5672
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:3014/health/live').status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # payment-api / payment-worker — same image (./services/payment-
+  # service), different command. payment-api is pure Postgres CRUD (no
+  # RabbitMQ); payment-worker owns the saga consumer (charges on
+  # order.created, compensating refunds on driver.assignment_failed).
+  payment-api:
+    build:
+      context: .
+      dockerfile: services/payment-service/Dockerfile
+    container_name: fetch-payment-api
+    restart: unless-stopped
+    command: ["sh", "-c", "uvicorn app.main:app --host $$HOST --port $$PORT"]
+    depends_on:
+      - postgres
     environment:
       PORT: 3005
       HOST: 0.0.0.0
@@ -301,15 +392,54 @@ services:
       retries: 3
       start_period: 10s
 
-  notification-service:
-    build: ./services/notification-service
-    container_name: fetch-notification-service
+  # No container_name/host port — scaled in the verification step
+  # (`docker compose up -d --scale payment-worker=3`) to prove the
+  # Inbox pattern prevents duplicate charges/refunds when multiple
+  # consumers compete for the same queue.
+  payment-worker:
+    build:
+      context: .
+      dockerfile: services/payment-service/Dockerfile
     restart: unless-stopped
+    command: ["sh", "-c", "uvicorn app.worker_main:app --host $$HOST --port $$WORKER_PORT"]
     depends_on:
+      - postgres
       - rabbitmq
+    environment:
+      WORKER_PORT: 3015
+      HOST: 0.0.0.0
+      ENV: production
+      DATABASE_URL: postgresql+psycopg://payment_user:payment_pass@postgres:5432/payment_db
+      RABBITMQ_URL: amqp://rabbitmq:5672
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:3015/health/live').status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # notification-api / notification-worker — same image (./services/
+  # notification-service), different command. notification-api is HTTP
+  # only (POST /notifications) and owns no RabbitMQ connection at all;
+  # notification-worker owns the order-lifecycle consumer.
+  notification-api:
+    build:
+      context: .
+      dockerfile: services/notification-service/Dockerfile
+    container_name: fetch-notification-api
+    restart: unless-stopped
+    command: ["node", "dist/server.js"]
     environment:
       PORT: 3006
       NODE_ENV: production
+      # See order-api's identical note — never actually used here, kept
+      # so config/index.ts's startup validation passes.
       RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3006:3006"
@@ -320,6 +450,31 @@ services:
           "node",
           "-e",
           "require('http').get('http://localhost:3006/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  notification-worker:
+    build:
+      context: .
+      dockerfile: services/notification-service/Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    depends_on:
+      - rabbitmq
+    environment:
+      WORKER_PORT: 3016
+      NODE_ENV: production
+      RABBITMQ_URL: amqp://rabbitmq:5672
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://localhost:3016/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
         ]
       interval: 10s
       timeout: 3s
