@@ -1,1 +1,14 @@
 logs/
+
+# Defense-in-depth, not the primary guard: every service already has its
+# own .gitignore covering .env/keys/etc. This is a root-level catch-all
+# so a future service added without one doesn't accidentally commit a
+# secret — verified live that nothing secret-shaped is currently tracked
+# (git ls-files | grep for .env/.pem/.key patterns returns only
+# .env.example files).
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key

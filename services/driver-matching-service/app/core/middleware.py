@@ -7,13 +7,53 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, StatusCode
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from app.core.logging import request_id_var
 from app.core.metrics import meter
 from app.core.tracing import propagator, tracer
 
 logger = logging.getLogger(__name__)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """See restaurant-service's identical-in-spirit middleware for the
+    full rationale (no CSP — this service's FastAPI /docs page would
+    break under one)."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+        return response
+
+
+class BodySizeLimitMiddleware(BaseHTTPMiddleware):
+    """See restaurant-service's identical-in-spirit middleware for the
+    full rationale and its Content-Length-only limitation."""
+
+    def __init__(self, app, max_bytes: int = 100_000):
+        super().__init__(app)
+        self.max_bytes = max_bytes
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > self.max_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "error": "PayloadTooLarge",
+                            "message": f"Request body exceeds {self.max_bytes} bytes",
+                        },
+                    )
+            except ValueError:
+                pass
+        return await call_next(request)
 
 # Same RED-metrics pattern as gateway's Node middleware.ts — see
 # payment-service's identical-in-spirit middleware for the full

@@ -10,9 +10,16 @@ from fastapi.responses import JSONResponse
 from app.core import tracing  # noqa: F401
 from app.core import metrics  # noqa: F401
 from app.api import assignments, drivers, health
+from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
-from app.core.middleware import MetricsMiddleware, RequestIdMiddleware, TracingMiddleware
+from app.core.middleware import (
+    BodySizeLimitMiddleware,
+    MetricsMiddleware,
+    RequestIdMiddleware,
+    SecurityHeadersMiddleware,
+    TracingMiddleware,
+)
 from app.events.consumer import start_consumer
 
 logger = configure_logging("driver-matching-service")
@@ -37,11 +44,16 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # An explicit allowlist, not "*" — see restaurant-service's
+    # identical-in-spirit main.py for why allow_origins=["*"] +
+    # allow_credentials=True is a dangerous combination to begin with.
+    allow_origins=settings.cors_allowed_origins_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(TracingMiddleware)
 app.add_middleware(MetricsMiddleware)
 # Starlette wraps middleware in reverse registration order, so the last one

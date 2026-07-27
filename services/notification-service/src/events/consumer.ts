@@ -6,12 +6,13 @@ import { parseOrderCreated } from './order-created.parser.js';
 import { validateEvent } from './schema-validator.js';
 import { tracer } from '../config/tracing.js';
 import { meter } from '../config/metrics.js';
+import { config } from '../config/index.js';
 
 const eventsConsumedTotal = meter.createCounter('events_consumed_total', {
   description: 'Events received by this consumer',
 });
 
-const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
+const RABBITMQ_URL = config.rabbitmqUrl;
 // Shared by every service in the saga (order, payment, driver-matching,
 // notification) — one topic exchange, routing keys namespaced by
 // aggregate (order.*, payment.*, driver.*).

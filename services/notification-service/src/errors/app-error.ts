@@ -11,3 +11,9 @@ export class ValidationError extends AppError {
     super(message, 400);
   }
 }
+
+export class ForbiddenError extends AppError {
+  constructor(message = 'Not allowed') {
+    super(message, 403);
+  }
+}

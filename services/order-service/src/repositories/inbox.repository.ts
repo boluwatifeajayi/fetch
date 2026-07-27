@@ -2,8 +2,11 @@ import pkg from "@prisma/client";
 const { PrismaClient, Prisma } = pkg;
 import type { Prisma as PrismaTypes } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { config } from "../config/index.js";
 
-const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
+// See order.repository.ts for why this reads config.databaseUrl, not
+// process.env.DATABASE_URL directly.
+const adapter = new PrismaPg({ connectionString: config.databaseUrl });
 const prisma = new PrismaClient({ adapter });
 
 export type ClaimOutcome = "claimed" | "duplicate";

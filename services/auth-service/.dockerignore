@@ -1,0 +1,16 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+.git
+*.log
+logs
+.DS_Store
+
+# RS256 key pair is per-environment and must never end up baked into an
+# image layer — same reasoning as this service's own .gitignore. Real
+# deployments mount these at runtime (a secrets volume, not a build
+# artifact); local/dev container runs generate a fresh pair the same way
+# `pnpm run dev` does.
+keys/

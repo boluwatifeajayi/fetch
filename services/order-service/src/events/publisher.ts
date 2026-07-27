@@ -5,6 +5,7 @@ import { logger } from '../config/logger.js';
 import { validateEvent } from './schema-validator.js';
 import { tracer } from '../config/tracing.js';
 import { meter } from '../config/metrics.js';
+import { config } from '../config/index.js';
 
 // Generic "how many events are actually moving through this system"
 // counter, for Dashboard 3 (Messaging) — see payment-service's
@@ -17,7 +18,7 @@ const eventsPublishedTotal = meter.createCounter('events_published_total', {
   description: 'Events successfully published to RabbitMQ',
 });
 
-const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
+const RABBITMQ_URL = config.rabbitmqUrl;
 // Shared by every service in the saga (order, payment, driver-matching,
 // notification) — one topic exchange, routing keys namespaced by
 // aggregate (order.*, payment.*, driver.*).

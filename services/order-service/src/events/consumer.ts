@@ -10,8 +10,9 @@ import { InboxRepository } from '../repositories/inbox.repository.js';
 import { validateEvent } from './schema-validator.js';
 import { tracer } from '../config/tracing.js';
 import { meter } from '../config/metrics.js';
+import { config } from '../config/index.js';
 
-const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
+const RABBITMQ_URL = config.rabbitmqUrl;
 const QUEUE = 'order-service.saga-events';
 const inboxRepository = new InboxRepository();
 

@@ -5,8 +5,9 @@ import { OutboxRepository } from '../repositories/outbox.repository.js';
 import { validateEvent, SchemaContractViolationError } from '../events/schema-validator.js';
 import { tracer } from '../config/tracing-outbox.js';
 import { meter } from '../config/metrics-outbox.js';
+import { config } from '../config/index.js';
 
-const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
+const RABBITMQ_URL = config.rabbitmqUrl;
 // Same exchange every saga participant publishes to and consumes from —
 // redeclared here rather than imported from ../events/publisher.js,
 // since this poller is a genuinely separate OS process (its own
