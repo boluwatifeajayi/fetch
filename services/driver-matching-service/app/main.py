@@ -19,6 +19,7 @@ from app.api import assignments, drivers, health
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
+from app.core.metrics import meter_provider
 from app.core.middleware import (
     BodySizeLimitMiddleware,
     MetricsMiddleware,
@@ -26,14 +27,25 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
     TracingMiddleware,
 )
+from app.core.tracing import tracer_provider
+from app.db.session import engine
 
 logger = configure_logging("driver-matching-service")
 
 
+# Shutdown cleanup lives in the post-yield block rather than a signal
+# handler: uvicorn installs its own SIGTERM/SIGINT handlers to drive its
+# native graceful HTTP shutdown (stop accepting connections, drain
+# in-flight requests), and a second handler in application code would
+# just replace uvicorn's instead of running alongside it.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     health.mark_started()
     yield
+    health.mark_shutting_down()
+    engine.dispose()
+    tracer_provider.shutdown()
+    meter_provider.shutdown()
 
 
 app = FastAPI(

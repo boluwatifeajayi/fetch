@@ -25,6 +25,9 @@ const QUEUE = 'notification-service.order-events';
 // closure — this flag is new, flipped alongside the 'connect'/
 // 'disconnect' handlers below.
 let rabbitMQConnected = false;
+let connectionModel: RecoveringChannelModel | null = null;
+let consumerChannel: Channel | null = null;
+let consumerTag: string | null = null;
 
 export function isRabbitMQConnected(): boolean {
   return rabbitMQConnected;
@@ -42,9 +45,11 @@ async function setupConsumer(model: RecoveringChannelModel): Promise<void> {
   await channel.bindQueue(queue, EXCHANGE, 'order.confirmed');
   await channel.bindQueue(queue, EXCHANGE, 'order.cancelled');
 
-  channel.consume(queue, (msg) => {
+  consumerChannel = channel;
+  const { consumerTag: tag } = await channel.consume(queue, (msg) => {
     if (msg) handleMessage(msg, channel);
   });
+  consumerTag = tag;
 
   logger.info({ exchange: EXCHANGE, queue }, 'consuming order lifecycle events from RabbitMQ');
 }
@@ -168,6 +173,7 @@ export function initConsumer(): void {
     .connect(RABBITMQ_URL, { recovery: true })
     .then(async (model) => {
       logger.info({ url: RABBITMQ_URL }, 'connected to RabbitMQ');
+      connectionModel = model;
       await setupConsumer(model);
       rabbitMQConnected = true;
 
@@ -202,4 +208,21 @@ export function initConsumer(): void {
         'initial RabbitMQ connection failed — order events will not be consumed until connected'
       );
     });
+}
+
+// Called during graceful shutdown. No in-flight drain loop needed here
+// unlike order-service's consumer.ts: handleMessage() above is fully
+// synchronous (dispatchNotification never awaits anything), so by the
+// time channel.cancel() resolves, whatever message was mid-processing
+// already ran to completion — there's no async gap for a message to be
+// "in flight" across.
+export async function closeConsumer(): Promise<void> {
+  if (consumerChannel && consumerTag) {
+    await consumerChannel.cancel(consumerTag);
+  }
+  rabbitMQConnected = false;
+  if (connectionModel) {
+    await connectionModel.close();
+    connectionModel = null;
+  }
 }

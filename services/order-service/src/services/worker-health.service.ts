@@ -24,9 +24,14 @@ export interface ReadinessStatus {
 }
 
 let appStarted = false;
+let shuttingDown = false;
 
 export function markStarted(): void {
   appStarted = true;
+}
+
+export function markShuttingDown(): void {
+  shuttingDown = true;
 }
 
 export const checkLiveness = (): HealthStatus => ({
@@ -83,6 +88,15 @@ function checkOutboxLoop(): DependencyCheck {
 }
 
 export async function checkReadiness(): Promise<ReadinessStatus> {
+  if (shuttingDown) {
+    return {
+      status: 'DOWN',
+      service: 'order-worker',
+      timestamp: new Date().toISOString(),
+      checks: {},
+    };
+  }
+
   const checks = {
     postgres: await checkPostgres(),
     saga_rabbitmq: checkSagaRabbitMQ(),

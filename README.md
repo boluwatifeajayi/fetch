@@ -506,6 +506,56 @@ Each check carries a `critical` flag rather than every dependency automatically 
 
 ---
 
+## Graceful Shutdown
+
+Before this phase, stopping a service meant `SIGTERM` → the process dies immediately, mid-request, mid-message, telemetry still sitting unflushed in a batch buffer. Every in-flight HTTP response gets cut off, every RabbitMQ message being processed is abandoned unacked (safe under at-least-once delivery, but forces a redundant redelivery-and-reprocess on whatever replaces it), and up to one full export interval's worth of traces/metrics is silently lost. Fine for a crash; not how a deploy or a scale-down should behave.
+
+Every process now runs the same shutdown sequence on `SIGTERM`/`SIGINT`:
+
+```
+signal received
+     │
+     ▼
+readiness flips to DOWN          (load balancer stops routing here)
+     │
+     ▼
+stop accepting new work           (HTTP: stop listening · workers: cancel consumers, stop timers)
+     │
+     ▼
+let in-flight work finish         (current request completes · current message acks/nacks)
+     │
+     ▼
+close connections/pools           (DB, Redis, RabbitMQ)
+     │
+     ▼
+flush OpenTelemetry                (force-export whatever hasn't hit the 5s batch timer yet)
+     │
+     ▼
+exit
+```
+
+**APIs** (Node/Express, Python/FastAPI): mark readiness `DOWN` first, then stop accepting new HTTP connections while letting whatever's in flight complete, then close DB/Redis pools, flush tracing/metrics, exit.
+
+**Workers**: cancel their RabbitMQ consumer(s) — `channel.cancel()` (amqplib) / `queue.cancel()` (aio_pika) stops new deliveries without disrupting a handler already in flight — wait (bounded, 5s) for any in-flight handler to finish so it can still ack/nack correctly, stop any background loop (order-worker's outbox publisher runs on a `setInterval`, not a consumer, so this means `clearInterval` plus draining whatever `pollOnce()` call was already running), then close RabbitMQ connections, DB pools, and flush telemetry.
+
+**Node specifics**: every API server now captures the `http.Server` instance from `app.listen()` (previously discarded) so `.close()` can be called on it, paired with `.closeIdleConnections()` (Node 18.2+) called immediately alongside it — without that second call, an idle keep-alive connection sitting between requests holds `.close()`'s callback pending until Node's default `keepAliveTimeout` (~5s) elapses on its own, since `.close()` alone only refuses *new* connections and waits for existing ones to end naturally, it doesn't proactively close idle ones. Each of the 4 services' `tracing.ts`/`metrics.ts` (and every worker's `-worker` counterpart) now exports its `TracerProvider`/`MeterProvider` instance directly — previously only the derived `Tracer`/`Meter` were exported — so shutdown code can call `.shutdown()` on the provider itself, which is what actually forces the `BatchSpanProcessor`/`PeriodicExportingMetricReader` to flush their buffers instead of dropping whatever hadn't hit the next scheduled export.
+
+**Python/uvicorn specifics**: uvicorn installs its own `SIGTERM`/`SIGINT` handlers (via `asyncio.loop.add_signal_handler()`) to drive its native graceful HTTP shutdown — stop accepting connections, drain in-flight requests. Application code installing a second handler for the same signal would silently *replace* uvicorn's instead of running alongside it (only one handler per signal per event loop), breaking uvicorn's own draining. So none of the 4 Python services touch the raw OS signal at all — every bit of custom cleanup (DB engine `dispose()`, OTel provider `shutdown()`, RabbitMQ consumer cancellation for workers) lives in the FastAPI **lifespan's post-`yield` block** instead, with the readiness flag flipped as the very first statement there. The ASGI lifespan-shutdown event fires essentially concurrently with uvicorn already refusing new connections, so this satisfies "fail readiness immediately" in practice.
+
+**order-worker is the most involved single process** in this phase: it owns three independent RabbitMQ connections (the saga consumer, the saga-event publisher, and the outbox publisher's own connection) and two independent Prisma clients (`outbox.repository.ts`, `inbox.repository.ts` — the latter's client wasn't even exported before this phase), all needing their own graceful teardown, consolidated into one ordered sequence in `worker.ts`.
+
+**payment-worker uniquely runs two independently-active consumers** in one process — the `payment-service.saga-events` queue and the `payment-service.dlq` queue — each gets its own consumer tag and in-flight counter so shutdown can cancel and drain both without either blocking on the other. The third queue, `payment-service.retry.30s`, needs no cancellation at all: it's a pure TTL/dead-letter-exchange mechanism (messages sit until their delay expires, then get auto-redelivered), never actively consumed by application code.
+
+Every process's own shutdown sequence is bounded by a force-exit safety timeout (8s) comfortably under Docker's default `SIGTERM`→`SIGKILL` grace window (10s), so a hung shutdown still exits cleanly via `process.exit(1)`/equivalent rather than being SIGKILLed mid-cleanup — and `docker-compose.yml` additionally sets an explicit `stop_grace_period: 30s` on every app service, for the legitimate case of draining an actually-long-running request or a slow in-flight message.
+
+**Verified live**, all three of the scenarios this phase set out to prove, against real infrastructure — no simulation:
+
+- **In-flight HTTP request survives shutdown**: opened a raw TCP connection to `order-api`, sent a request with headers deliberately incomplete (holding the connection open, in-flight from the server's perspective), sent `SIGTERM` to the process, then confirmed two things before finishing the request — a *new* connection attempt during the shutdown window was immediately refused (`ECONNREFUSED`, since the server had already stopped listening), while the original in-flight connection, completed a second later, still received a real `200 OK`. The process then exited cleanly. Log confirms the full sequence: `SIGTERM received` → the in-flight request's own `request handled` log line → `graceful shutdown complete`.
+- **In-flight RabbitMQ message finishes and acks, no duplicate processing**: published 8 real `order.created` events to the saga exchange, split across an isolated `payment-worker` instance and the already-running one (RabbitMQ's normal competing-consumers dispatch), then sent `SIGTERM` to the isolated instance immediately after publishing. Its log shows 4 messages received *before* shutdown began, then fully processed (transaction created, `payment.succeeded` published) *after* — proving the in-flight drain actually waited for real async work (a DB write + a publish) to complete rather than just returning instantly. Verified via direct Postgres query: all 8 orders (4 processed by the shutting-down instance, 4 by the other) produced **exactly one** transaction row each — zero duplicates — and `rabbitmqctl list_queues` confirmed both `payment-service.saga-events` and `payment-service.dlq` ended at 0 messages / 1 consumer, meaning the shutting-down instance's consumer was cleanly cancelled with nothing left stuck unacked.
+- **Telemetry isn't lost on shutdown**: triggered a real cross-service saga cascade (an `order.created` → `payment.succeeded` → driver-matching's assignment failure → `driver.assignment_failed` back to payment-service) timed so the final `driver.assignment_failed` handling — and the `refunds_total`/`events_consumed_total` metrics it recorded — landed on an isolated `payment-worker` instance *during* its own `SIGTERM`-triggered shutdown, well inside the 5-second metrics export interval that would otherwise have dropped it. Confirmed the `process driver.assignment_failed` span reached Jaeger (queried its HTTP API directly, matched by `event.id`), and confirmed the metric reached both the OTel Collector's `/metrics` endpoint and, from there, got scraped into Prometheus itself (`refunds_total{exported_instance="..."} 1`, queried via Prometheus's own HTTP API) — a data point that could only have arrived via the forced `meterProvider.shutdown()` flush, since the process exited well under a second after recording it.
+
+---
+
 ## Getting Started
 
 ### Prerequisites

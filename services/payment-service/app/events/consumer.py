@@ -107,6 +107,18 @@ TRANSIENT_EXCEPTION_TYPES = (OperationalError, DBAPIError, TimeoutError, Connect
 # RabbitMQ's implicit nack-triggered dead-lettering.
 _dlx_exchange: aio_pika.abc.AbstractExchange | None = None
 
+# Two independently-active consumers share this one process — the main
+# saga-events queue and the DLQ — each needs its own consumer tag and
+# in-flight counter so graceful shutdown can drain both without either
+# blocking on the other.
+_queue: aio_pika.abc.AbstractQueue | None = None
+_consumer_tag: str | None = None
+_in_flight_main = 0
+
+_dlq_queue: aio_pika.abc.AbstractQueue | None = None
+_dlq_consumer_tag: str | None = None
+_in_flight_dlq = 0
+
 
 def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, TRANSIENT_EXCEPTION_TYPES)
@@ -575,15 +587,34 @@ async def _on_dlq_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
             request_id_var.reset(token)
 
 
+async def _on_message_tracked(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+    global _in_flight_main
+    _in_flight_main += 1
+    try:
+        await _on_message(message)
+    finally:
+        _in_flight_main -= 1
+
+
+async def _on_dlq_message_tracked(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+    global _in_flight_dlq
+    _in_flight_dlq += 1
+    try:
+        await _on_dlq_message(message)
+    finally:
+        _in_flight_dlq -= 1
+
+
 async def start_consumer() -> None:
-    global _dlx_exchange
+    global _dlx_exchange, _queue, _consumer_tag, _dlq_queue, _dlq_consumer_tag
     try:
         channel, exchange = await messaging.connect(settings.rabbitmq_url)
 
         queue = await channel.declare_queue(QUEUE_NAME, durable=True, arguments=MAIN_QUEUE_ARGS)
         await queue.bind(exchange, routing_key="order.created")
         await queue.bind(exchange, routing_key="driver.assignment_failed")
-        await queue.consume(_on_message)
+        _consumer_tag = await queue.consume(_on_message_tracked)
+        _queue = queue
         logger.info(f"consuming saga events from RabbitMQ, queue={QUEUE_NAME}")
 
         await messaging.declare_retry_infrastructure(channel, RETRY_EXCHANGE, RETRY_QUEUE_NAME, RETRY_DELAY_MS)
@@ -591,7 +622,27 @@ async def start_consumer() -> None:
         _dlx_exchange = await channel.declare_exchange(DLX_EXCHANGE, aio_pika.ExchangeType.FANOUT, durable=True)
         dlq = await channel.declare_queue(DLQ_NAME, durable=True)
         await dlq.bind(_dlx_exchange)
-        await dlq.consume(_on_dlq_message)
+        _dlq_consumer_tag = await dlq.consume(_on_dlq_message_tracked)
+        _dlq_queue = dlq
         logger.info(f"consuming dead-lettered events from RabbitMQ, queue={DLQ_NAME}")
     except Exception as exc:
         logger.warning(f"initial RabbitMQ connection failed — saga events will not be consumed until connected: {exc}")
+
+
+async def stop_consumer() -> None:
+    """Called during graceful shutdown: cancel() on both queues stops new
+    deliveries without disrupting a handler already in flight, so the
+    in-flight-counter drain below only ever waits for handlers that were
+    already running when shutdown began. Bounded by a timeout since a
+    stuck handler shouldn't block process exit forever. The retry queue
+    (payment-service.retry.30s) needs no cancellation — it's a pure
+    TTL/dead-letter mechanism, never actively consumed by this process."""
+    if _queue is not None and _consumer_tag is not None:
+        await _queue.cancel(_consumer_tag)
+    if _dlq_queue is not None and _dlq_consumer_tag is not None:
+        await _dlq_queue.cancel(_dlq_consumer_tag)
+
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 5
+    while (_in_flight_main > 0 or _in_flight_dlq > 0) and loop.time() < deadline:
+        await asyncio.sleep(0.1)

@@ -35,12 +35,26 @@ const PRODUCER = 'order-service';
 const SCHEMA_VERSION = 1;
 
 let channel: Channel | null = null;
+let connectionModel: RecoveringChannelModel | null = null;
 
 // Readiness check for /health/ready — mirrors the same `channel !== null`
 // signal publish() already gates on above, exported rather than
 // duplicated so health.service.ts can't drift out of sync with it.
 export function isRabbitMQConnected(): boolean {
   return channel !== null;
+}
+
+// Called during graceful shutdown. No consumer to cancel here — this
+// module only ever publishes — so closing the connection once any
+// in-flight publish() calls have returned (they're synchronous from the
+// caller's perspective, so by the time shutdown.ts awaits this there's
+// nothing left in-flight) is the whole story.
+export async function closeMessaging(): Promise<void> {
+  channel = null;
+  if (connectionModel) {
+    await connectionModel.close();
+    connectionModel = null;
+  }
 }
 
 async function setupChannel(model: RecoveringChannelModel): Promise<void> {
@@ -61,6 +75,7 @@ export function initMessaging(): void {
     .connect(RABBITMQ_URL, { recovery: true })
     .then(async (model) => {
       logger.info({ url: RABBITMQ_URL }, 'connected to RabbitMQ');
+      connectionModel = model;
       await setupChannel(model);
 
       model.on('connect', () => {

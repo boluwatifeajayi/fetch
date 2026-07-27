@@ -7,7 +7,10 @@ import { config } from "../config/index.js";
 // See order.repository.ts for why this reads config.databaseUrl, not
 // process.env.DATABASE_URL directly.
 const adapter = new PrismaPg({ connectionString: config.databaseUrl });
-const prisma = new PrismaClient({ adapter });
+// Exported so worker.ts's shutdown sequence can $disconnect() this pool
+// too — a genuinely separate PrismaClient from outbox.repository.ts's,
+// not just a different repository over the same instance.
+export const prisma = new PrismaClient({ adapter });
 
 export type ClaimOutcome = "claimed" | "duplicate";
 

@@ -13,11 +13,17 @@ router = APIRouter()
 start_time = time.time()
 
 _app_started = False
+_shutting_down = False
 
 
 def mark_started() -> None:
     global _app_started
     _app_started = True
+
+
+def mark_shutting_down() -> None:
+    global _shutting_down
+    _shutting_down = True
 
 
 def _uptime() -> float:
@@ -65,6 +71,15 @@ async def _check_rabbitmq() -> dict:
 
 @router.get("/ready")
 async def get_readiness():
+    if _shutting_down:
+        body = {
+            "status": "DOWN",
+            "service": "driver-worker",
+            "timestamp": datetime.utcnow().isoformat(),
+            "checks": {},
+        }
+        return JSONResponse(status_code=503, content=body)
+
     checks = {
         "postgres": await asyncio.to_thread(_check_postgres),
         "rabbitmq": await _check_rabbitmq(),

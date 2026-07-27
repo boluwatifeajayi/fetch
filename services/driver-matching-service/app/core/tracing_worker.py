@@ -18,9 +18,12 @@ from app.core.config import settings
 
 SERVICE_NAME = "driver-matching-service-worker"
 
-_provider = TracerProvider(resource=Resource.create({"service.name": SERVICE_NAME}))
-_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint)))
-trace.set_tracer_provider(_provider)
+# Exported so worker_main.py's shutdown hook can call .shutdown() on it —
+# flushes any spans still sitting in the BatchSpanProcessor's buffer
+# instead of dropping them when the process exits.
+tracer_provider = TracerProvider(resource=Resource.create({"service.name": SERVICE_NAME}))
+tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint)))
+trace.set_tracer_provider(tracer_provider)
 
 propagate.set_global_textmap(TraceContextTextMapPropagator())
 propagator: TextMapPropagator = propagate.get_global_textmap()

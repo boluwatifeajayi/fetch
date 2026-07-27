@@ -30,9 +30,12 @@ from app.core.config import settings
 
 SERVICE_NAME = "payment-service"
 
-_provider = TracerProvider(resource=Resource.create({"service.name": SERVICE_NAME}))
-_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint)))
-trace.set_tracer_provider(_provider)
+# Exported so the lifespan shutdown hook can call .shutdown() on it —
+# flushes any spans still sitting in the BatchSpanProcessor's buffer
+# instead of dropping them when the process exits.
+tracer_provider = TracerProvider(resource=Resource.create({"service.name": SERVICE_NAME}))
+tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint)))
+trace.set_tracer_provider(tracer_provider)
 
 # The W3C traceparent/tracestate header format (already the SDK's
 # default, set explicitly for the same reason order-service's

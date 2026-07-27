@@ -72,6 +72,20 @@ async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_
     return _channel, _exchange
 
 
+async def close() -> None:
+    """Called during graceful shutdown, after the consumer has already
+    been cancelled and any in-flight message handling has drained (see
+    events/consumer.py's stop_consumer()) — closing the connection here
+    just tears down the socket, it isn't responsible for stopping new
+    deliveries itself."""
+    global _connection, _channel, _exchange
+    if _connection is not None:
+        await _connection.close()
+    _connection = None
+    _channel = None
+    _exchange = None
+
+
 async def publish_event(routing_key: str, payload: dict, request_id: str) -> None:
     """Fire-and-forget by design: never raises, so a RabbitMQ blip can
     never fail the caller — whether that's an HTTP request or another

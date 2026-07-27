@@ -21,9 +21,14 @@ export interface ReadinessStatus {
 }
 
 let appStarted = false;
+let shuttingDown = false;
 
 export function markStarted(): void {
   appStarted = true;
+}
+
+export function markShuttingDown(): void {
+  shuttingDown = true;
 }
 
 export const checkLiveness = (): HealthStatus => ({
@@ -44,6 +49,15 @@ export const checkStartup = (): HealthStatus => ({
 // RabbitMQ moved here instead: this process's whole job is consuming
 // order lifecycle events and dispatching notifications in reaction.
 export const checkReadiness = (): ReadinessStatus => {
+  if (shuttingDown) {
+    return {
+      status: 'DOWN',
+      service: 'notification-worker',
+      timestamp: new Date().toISOString(),
+      checks: {},
+    };
+  }
+
   const checks: Record<string, DependencyCheck> = {
     rabbitmq: isRabbitMQConnected()
       ? { status: 'UP', critical: true }

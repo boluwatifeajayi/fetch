@@ -25,9 +25,14 @@ export interface ReadinessStatus {
 // bound — see auth-service's identical-in-spirit health.service.ts for
 // the full rationale (distinct from liveness/readiness).
 let appStarted = false;
+let shuttingDown = false;
 
 export function markStarted(): void {
   appStarted = true;
+}
+
+export function markShuttingDown(): void {
+  shuttingDown = true;
 }
 
 export const checkLiveness = (): HealthStatus => ({
@@ -61,6 +66,15 @@ async function checkPostgres(): Promise<DependencyCheck> {
 // order.confirmed/cancelled publishing, the outbox publisher) moved to
 // the worker. Postgres is this process's only real dependency now.
 export async function checkReadiness(): Promise<ReadinessStatus> {
+  if (shuttingDown) {
+    return {
+      status: 'DOWN',
+      service: 'order-api',
+      timestamp: new Date().toISOString(),
+      checks: {},
+    };
+  }
+
   const checks = { postgres: await checkPostgres() };
   const allUp = Object.values(checks).every((c) => !c.critical || c.status === 'UP');
   return {

@@ -38,6 +38,10 @@ events_consumed_total = meter.create_counter(
     "events_consumed_total", description="Events received by this consumer"
 )
 
+_queue: aio_pika.abc.AbstractQueue | None = None
+_consumer_tag: str | None = None
+_in_flight = 0
+
 
 async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
     match_start = time.monotonic()
@@ -163,12 +167,42 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
             span.end()
 
 
+async def _on_message_tracked(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+    # message.process() inside _on_message already handles ack/nack —
+    # this wrapper only exists so graceful shutdown can tell "handlers
+    # still running" apart from "queue idle", the same in-flight-counter
+    # pattern used on the Node side (order-service's consumer.ts).
+    global _in_flight
+    _in_flight += 1
+    try:
+        await _on_message(message)
+    finally:
+        _in_flight -= 1
+
+
 async def start_consumer() -> None:
+    global _queue, _consumer_tag
     try:
         channel, exchange = await messaging.connect(settings.rabbitmq_url)
         queue = await channel.declare_queue(QUEUE_NAME, durable=True)
         await queue.bind(exchange, routing_key="payment.succeeded")
-        await queue.consume(_on_message)
+        _consumer_tag = await queue.consume(_on_message_tracked)
+        _queue = queue
         logger.info(f"consuming saga events from RabbitMQ, queue={QUEUE_NAME}")
     except Exception as exc:
         logger.warning(f"initial RabbitMQ connection failed — saga events will not be consumed until connected: {exc}")
+
+
+async def stop_consumer() -> None:
+    """Called during graceful shutdown: cancel() stops new deliveries on
+    this queue without disrupting an _on_message invocation already in
+    flight, so the in-flight-counter drain below only ever waits for
+    handlers that were already running. Bounded by a timeout since a
+    stuck handler shouldn't block process exit forever."""
+    if _queue is not None and _consumer_tag is not None:
+        await _queue.cancel(_consumer_tag)
+
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 5
+    while _in_flight > 0 and loop.time() < deadline:
+        await asyncio.sleep(0.1)

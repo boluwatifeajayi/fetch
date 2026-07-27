@@ -32,9 +32,14 @@ export interface ReadinessStatus {
 // orchestrator's startupProbe gates on before it starts liveness/
 // readiness probing at all.
 let appStarted = false;
+let shuttingDown = false;
 
 export function markStarted(): void {
   appStarted = true;
+}
+
+export function markShuttingDown(): void {
+  shuttingDown = true;
 }
 
 export const checkLiveness = (): HealthStatus => ({
@@ -62,6 +67,15 @@ async function checkPostgres(): Promise<DependencyCheck> {
 }
 
 export async function checkReadiness(): Promise<ReadinessStatus> {
+  if (shuttingDown) {
+    return {
+      status: 'DOWN',
+      service: 'auth-service',
+      timestamp: new Date().toISOString(),
+      checks: {},
+    };
+  }
+
   const checks = { postgres: await checkPostgres() };
   const allUp = Object.values(checks).every((c) => !c.critical || c.status === 'UP');
   return {

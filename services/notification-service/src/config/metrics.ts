@@ -18,7 +18,10 @@ const OTLP_METRICS_ENDPOINT =
 // buckets — same as gateway's, for Dashboard 2 (Service Health).
 const HTTP_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10];
 
-const provider = new MeterProvider({
+// Exported so server.ts can call .shutdown() on it during graceful
+// shutdown — flushes any counters/histograms recorded since the last
+// periodic export (every 5s) instead of losing that last sliver on exit.
+export const meterProvider = new MeterProvider({
   resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME }),
   readers: [
     new PeriodicExportingMetricReader({
@@ -36,6 +39,6 @@ const provider = new MeterProvider({
     },
   ],
 });
-metrics.setGlobalMeterProvider(provider);
+metrics.setGlobalMeterProvider(meterProvider);
 
 export const meter = metrics.getMeter(SERVICE_NAME);

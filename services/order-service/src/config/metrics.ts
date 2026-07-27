@@ -31,7 +31,11 @@ const SAGA_DURATION_BUCKETS_SECONDS = [0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20, 30, 6
 // Service Health needs comparable per-service HTTP latency).
 const HTTP_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10];
 
-const provider = new MeterProvider({
+// Exported so server.ts/worker.ts can call .shutdown() on it during
+// graceful shutdown — that's what flushes any counters/histograms
+// recorded since the last periodic export (every 5s) instead of losing
+// that last sliver on exit.
+export const meterProvider = new MeterProvider({
   resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME }),
   readers: [
     new PeriodicExportingMetricReader({
@@ -56,6 +60,6 @@ const provider = new MeterProvider({
     },
   ],
 });
-metrics.setGlobalMeterProvider(provider);
+metrics.setGlobalMeterProvider(meterProvider);
 
 export const meter = metrics.getMeter(SERVICE_NAME);
