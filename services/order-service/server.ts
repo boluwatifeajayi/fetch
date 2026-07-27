@@ -3,9 +3,10 @@
 // driver adapter), which is earlier in the import graph than
 // config/index.ts's own dotenv.config() call.
 import 'dotenv/config';
-// Also must run early — before any code that might create a span — so
-// the global TracerProvider exists first.
+// Also must run early — before any code that might create a span/
+// metric — so the global TracerProvider/MeterProvider exist first.
 import './src/config/tracing.js';
+import './src/config/metrics.js';
 import app from './src/app.js';
 import { config } from './src/config/index.js';
 import { loadPublicKey } from './src/middleware/auth-middleware.js';

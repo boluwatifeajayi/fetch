@@ -13,8 +13,33 @@ import * as restaurantClient from '../clients/restaurant.client.js';
 import { ForbiddenError, NotFoundError, OrderRejectedError } from '../errors/app-error.js';
 import { assertValidTransition } from './order-status.state-machine.js';
 import { validateEvent } from '../events/schema-validator.js';
+import { meter } from '../config/metrics.js';
 
 const orderRepository = new OrderRepository();
+
+// Business metrics (Step 3): the counters a product/ops team would
+// actually watch, not infra internals. Success/cancellation rate are
+// deliberately NOT their own metric — a rate is never stored directly in
+// this system, only computed as a ratio over raw counters (e.g.
+// orders_confirmed_total / orders_created_total in PromQL). Storing a
+// pre-computed rate would go stale the moment it's read; a query over
+// counters never does.
+const ordersCreatedTotal = meter.createCounter('orders_created_total', {
+  description: 'Orders successfully created',
+});
+const ordersConfirmedTotal = meter.createCounter('orders_confirmed_total', {
+  description: 'Orders that reached CONFIRMED',
+});
+const ordersCancelledTotal = meter.createCounter('orders_cancelled_total', {
+  description: 'Orders that reached CANCELLED',
+});
+// The saga's actual end-to-end duration: order creation to CONFIRMED/
+// CANCELLED, spanning every hop (payment, driver matching) in between —
+// not any single request's latency.
+const sagaDurationSeconds = meter.createHistogram('saga_duration_seconds', {
+  description: 'Time from order creation to CONFIRMED or CANCELLED',
+  unit: 's',
+});
 
 export interface CreateOrderItemInput {
   menuItemId: string;
@@ -125,6 +150,7 @@ export async function createOrder(
     { id: orderId, userId, restaurantId, totalAmount, items: orderItems },
     { eventId, routingKey: 'order.created', payload: outboxPayload, requestId, traceContext }
   );
+  ordersCreatedTotal.add(1);
   log.info(
     { orderId: order.id, totalAmount: totalAmount.toString(), eventId },
     'order created, outbox event recorded in the same transaction'
@@ -157,5 +183,19 @@ export async function updateOrderStatus(id: string, newStatus: OrderStatus) {
   // allowed to make this specific transition, once a role model exists.
   // Phase 1 only requires *some* valid token (see requireAuth on the route).
   assertValidTransition(order.status, newStatus);
-  return orderRepository.updateStatus(id, newStatus);
+  const updated = await orderRepository.updateStatus(id, newStatus);
+
+  // The single point every path to CONFIRMED/CANCELLED passes through,
+  // regardless of which saga event triggered it (see events/
+  // consumer.ts) — so this is where the saga's end gets measured against
+  // its start (order.createdAt), not duplicated per call site.
+  if (newStatus === 'CONFIRMED') {
+    ordersConfirmedTotal.add(1);
+    sagaDurationSeconds.record((Date.now() - order.createdAt.getTime()) / 1000, { outcome: 'confirmed' });
+  } else if (newStatus === 'CANCELLED') {
+    ordersCancelledTotal.add(1);
+    sagaDurationSeconds.record((Date.now() - order.createdAt.getTime()) / 1000, { outcome: 'cancelled' });
+  }
+
+  return updated;
 }

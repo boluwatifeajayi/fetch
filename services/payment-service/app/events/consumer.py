@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.core.event_versioning import NormalizedOrderCreated, parse_order_created
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.logging import request_id_var
+from app.core.metrics import meter
 from app.core.poison import (
     BusinessValidationError,
     MalformedPayloadError,
@@ -33,6 +34,18 @@ from app.services import payment_service
 logger = logging.getLogger(__name__)
 
 QUEUE_NAME = "payment-service.saga-events"
+
+payments_charged_total = meter.create_counter(
+    "payments_charged_total", description="Payments successfully charged"
+)
+refunds_total = meter.create_counter("refunds_total", description="Compensating refunds issued")
+retry_count_total = meter.create_counter(
+    "retry_count_total", description="Messages routed to the transient-failure retry queue"
+)
+dlq_count_total = meter.create_counter("dlq_count_total", description="Messages dead-lettered")
+inbox_duplicates_prevented_total = meter.create_counter(
+    "inbox_duplicates_prevented_total", description="Redeliveries recognized and skipped by the inbox"
+)
 
 # Dead-letter infrastructure. A message that keeps failing no longer
 # vanishes silently or gets stuck retrying the main queue forever —
@@ -195,9 +208,11 @@ async def _handle_order_created(event: dict, event_id: str, routing_key: str, re
     outcome, transaction, parsed = await asyncio.to_thread(_charge_transactionally, event, event_id, routing_key)
 
     if outcome == "duplicate":
+        inbox_duplicates_prevented_total.add(1, {"event_type": "order.created"})
         logger.info(f"event {event_id} already processed, skipping charge (idempotent)")
         return
 
+    payments_charged_total.add(1)
     if parsed.schema_version == 1:
         logger.warning(
             f"order.created v1 received from {event.get('producer', 'unknown')} (event {event_id}) — "
@@ -299,12 +314,14 @@ async def _handle_driver_assignment_failed(event: dict, event_id: str, routing_k
     outcome, refund = await asyncio.to_thread(_refund_transactionally, event, event_id, routing_key)
 
     if outcome == "duplicate":
+        inbox_duplicates_prevented_total.add(1, {"event_type": "driver.assignment_failed"})
         logger.info(f"event {event_id} already processed, skipping refund (idempotent)")
         return
     if outcome == "no_transaction":
         logger.warning(f"no transaction found for order {event.get('orderId')}, nothing to refund")
         return
 
+    refunds_total.add(1)
     logger.info(f"refund {refund.id} created for order {event['orderId']} (event {event_id})")
     await messaging.publish_event(
         "payment.refunded",
@@ -342,6 +359,7 @@ async def _send_to_dlq(
     }
 
     if _dlx_exchange is None:
+        dlq_count_total.add(1, {"category": category.value, "persisted": "false"})
         logger.error(
             f"DLX not connected — event {event_id} could not be persisted to the DLQ. "
             f"diagnostics={json.dumps(diagnostics)} payload={event}"
@@ -356,6 +374,7 @@ async def _send_to_dlq(
         headers={"x-request-id": event.get("requestId", "unknown")},
     )
     await _dlx_exchange.publish(message, routing_key=original_routing_key)
+    dlq_count_total.add(1, {"category": category.value, "persisted": "true"})
 
 
 def _mark_inbox_failed(event_id: str, error: str) -> None:
@@ -410,6 +429,7 @@ async def _handle_processing_failure(
                 )
                 await message.nack(requeue=True)
                 return
+            retry_count_total.add(1, {"routing_key": message.routing_key})
             logger.warning(
                 f"transient failure processing event {event_id} (attempt {retry_count}/{MAX_TRANSIENT_RETRIES}): "
                 f"{exc} -> routed to retry queue for {RETRY_DELAY_MS // 1000}s"

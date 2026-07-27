@@ -122,6 +122,39 @@ gateway: POST /orders (root)
 
 Every span carries the attributes you'd want to click into: `order.id`/`event.id`, `messaging.destination`, `db.operation`, HTTP method/route/status — confirmed directly against Jaeger's API, not just assumed from the code.
 
+### Metrics (OpenTelemetry, Prometheus)
+
+Traces answer "what happened to this one order." Metrics answer "how is the system doing right now, in aggregate" — the two are complementary, not redundant. Every service exports OpenTelemetry metrics over the same OTLP pipeline traces use, to the same Collector, which serves them for **Prometheus** to scrape (`infra/prometheus/prometheus.yml`) — UI/query API at **http://localhost:9090**:
+
+```
+services (host) --OTLP/HTTP:4318--> otel-collector --scraped by--> prometheus:9090
+```
+
+Three instrument types, used for what they're actually for:
+- **Counter** (only ever increases) — `orders_created_total`, `payments_charged_total`, `dlq_count_total`, etc. Rates and ratios are computed from these via PromQL (`rate(x[5m])`), never stored as their own metric — a stored rate goes stale the instant it's read, a query over a counter never does.
+- **Gauge** (goes up and down — current state) — `outbox_backlog`, implemented as an **observable** gauge: a callback that queries `outbox_events` for the current unpublished-row count, invoked on the SDK's own export schedule. The source of truth is always "whatever's actually in the table right now," never something code increments/decrements by hand and risks drifting out of sync with reality.
+- **Histogram** (a distribution) — `http_request_duration_seconds`, `saga_duration_seconds`, `matching_latency_seconds`. **Custom bucket boundaries matter here**: verified live that the SDK's default boundaries (0, 5, 10, 25 ... 10000) are tuned for millisecond-scale values — recording sub-second `_seconds` durations against those defaults collapsed everything into the first bucket or two, producing a useless histogram. Every `_seconds` histogram in this system gets explicit bucket boundaries matched to its actual scale (Prometheus's own standard sub-10-second latency buckets for HTTP/matching latency; wider 0.1s–60s buckets for `saga_duration_seconds`, since a saga is a whole multi-hop business transaction, not one request/response).
+
+**Business metrics** (the ones a product/ops team would actually watch, owned by order-service since it's the one component that sees both the start and end of every saga): `orders_created_total`, `orders_confirmed_total`, `orders_cancelled_total`, `saga_duration_seconds`. Success rate and cancellation rate are deliberately *not* their own metric — they're PromQL ratios over the counters above (`orders_confirmed_total / orders_created_total`).
+
+Full catalog:
+
+| Service | Metric | Type |
+|---|---|---|
+| gateway | `http_requests_total`, `http_request_duration_seconds` | Counter, Histogram |
+| order-service | `orders_created_total`, `orders_confirmed_total`, `orders_cancelled_total`, `saga_duration_seconds` | Counter ×3, Histogram |
+| order-service (outbox-publisher) | `outbox_backlog`, `outbox_publish_success_total`, `outbox_publish_failure_total` | Gauge, Counter ×2 |
+| payment-service | `payments_charged_total`, `refunds_total`, `retry_count_total`, `dlq_count_total`, `inbox_duplicates_prevented_total` | Counter ×5 |
+| driver-matching-service | `assignment_success_total`, `assignment_failure_total`, `matching_latency_seconds` | Counter ×2, Histogram |
+| notification-service | `notifications_sent_total`, `notifications_failed_total` | Counter ×2 |
+
+**Verified live**, all against Prometheus's real query API, not assumed from the code:
+- Placed 3 real orders (2 succeeded, 1 forced to fail by exhausting available drivers) — `orders_created_total` read back exactly `3`, `orders_confirmed_total` exactly `2`, `orders_cancelled_total` exactly `1`; `orders_confirmed_total / orders_created_total` (success rate) computed to `0.667`, matching reality
+- `saga_duration_seconds` and `matching_latency_seconds` both landed in sensible, non-collapsed buckets (saga: ~1–2s, matching: tens of milliseconds) — confirming the custom bucket fix actually works in the real services, not just the throwaway script that first caught the problem
+- **Gauge behavior specifically**: stopped RabbitMQ, created 2 orders (outbox writes still succeed — see the Outbox pattern above), `outbox_backlog` read `2`; restarted RabbitMQ, watched the publisher drain the backlog, `outbox_backlog` read `0` again
+- `payments_charged_total`, `refunds_total`, `assignment_success_total`/`assignment_failure_total`, and `notifications_sent_total` (broken down by event type) all matched the real event counts from the same 3 orders exactly
+- Redelivered a duplicate event and published a synthetic poison event directly to RabbitMQ — `inbox_duplicates_prevented_total` and `dlq_count_total` both incremented with the correct labels
+
 ### Resilience: timeouts, retries, circuit breaker
 
 The one real synchronous inter-service call in the system — **order-service → restaurant-service**, checking menu item availability/price when placing an order — is wrapped in two layers, in this order:
@@ -317,9 +350,9 @@ From the repo root:
 ./start.sh
 ```
 
-This does the whole sequence for you: starts Postgres/Redis/RabbitMQ/Jaeger/the OTel Collector via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
+This does the whole sequence for you: starts Postgres/Redis/RabbitMQ/Jaeger/the OTel Collector/Prometheus via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
 
-Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`.
+Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`; Prometheus at `http://localhost:9090`.
 
 ### Running a single service manually
 
@@ -374,8 +407,10 @@ fetch/
 ├── infra/
 │   ├── postgres/
 │   │   └── init.sql             # Per-service DB and user setup
-│   └── otel/
-│       └── otel-collector-config.yaml  # OTLP receiver -> Jaeger exporter
+│   ├── otel/
+│   │   └── otel-collector-config.yaml  # OTLP receiver -> Jaeger (traces) + Prometheus (metrics)
+│   └── prometheus/
+│       └── prometheus.yml       # Scrapes the Collector's Prometheus exporter endpoint
 ├── .github/
 │   └── workflows/               # Per-service CI (path-filtered)
 ├── docker-compose.yml           # Postgres, Redis, RabbitMQ, and 5 of 6 app services

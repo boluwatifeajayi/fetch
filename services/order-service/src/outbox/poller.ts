@@ -4,6 +4,7 @@ import { logger } from '../config/logger.js';
 import { OutboxRepository } from '../repositories/outbox.repository.js';
 import { validateEvent, SchemaContractViolationError } from '../events/schema-validator.js';
 import { tracer } from '../config/tracing-outbox.js';
+import { meter } from '../config/metrics-outbox.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Same exchange every saga participant publishes to and consumes from —
@@ -16,6 +17,26 @@ const POLL_INTERVAL_MS = 1000;
 const BATCH_SIZE = 20;
 
 const outboxRepository = new OutboxRepository();
+
+const outboxPublishSuccessTotal = meter.createCounter('outbox_publish_success_total', {
+  description: 'Outbox rows successfully published to RabbitMQ',
+});
+const outboxPublishFailureTotal = meter.createCounter('outbox_publish_failure_total', {
+  description: 'Outbox publish attempts that failed (schema violation or broker unreachable)',
+});
+// Gauge, not a counter — this is current state ("how many rows are
+// waiting right now"), which can go up or down, unlike the two counters
+// above. Observable (callback-based) rather than something code calls
+// .add()/.set() on: the SDK asks for the current value on its own export
+// schedule, so the source of truth stays "whatever's actually in
+// outbox_events right now" instead of something that could drift out of
+// sync with the database.
+meter.createObservableGauge('outbox_backlog', {
+  description: 'Outbox rows not yet published',
+}).addCallback(async (observableResult) => {
+  const backlog = await outboxRepository.countUnpublished();
+  observableResult.observe(backlog);
+});
 
 let channel: Channel | null = null;
 
@@ -86,6 +107,7 @@ async function pollOnce(): Promise<void> {
           headers,
         });
         await outboxRepository.markPublished(row.id);
+        outboxPublishSuccessTotal.add(1, { routingKey: row.routingKey });
         logger.info(
           { outboxId: row.id, eventId: row.eventId, routingKey: row.routingKey },
           'outbox event published'
@@ -93,6 +115,7 @@ async function pollOnce(): Promise<void> {
       } catch (err) {
         span.recordException(err as Error);
         span.setStatus({ code: SpanStatusCode.ERROR });
+        outboxPublishFailureTotal.add(1, { routingKey: row.routingKey });
         await outboxRepository.recordFailedAttempt(row.id, (err as Error).message);
         if (err instanceof SchemaContractViolationError) {
           logger.error(

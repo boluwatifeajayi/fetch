@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 
 import aio_pika
 from opentelemetry import context as otel_context
@@ -11,6 +12,7 @@ from app.core import messaging, schema_validator
 from app.core.config import settings
 from app.core.exceptions import ConflictError
 from app.core.logging import request_id_var
+from app.core.metrics import meter
 from app.core.tracing import propagator, tracer
 from app.db.session import SessionLocal
 from app.schemas.assignment import AssignmentCreate
@@ -20,8 +22,22 @@ logger = logging.getLogger(__name__)
 
 QUEUE_NAME = "driver-matching-service.saga-events"
 
+assignment_success_total = meter.create_counter(
+    "assignment_success_total", description="Orders successfully assigned a driver"
+)
+assignment_failure_total = meter.create_counter(
+    "assignment_failure_total", description="Orders that failed to get a driver assigned"
+)
+# Time from receiving payment.succeeded to publishing driver.assigned or
+# driver.assignment_failed — the whole matching decision, not just the
+# DB write (that's db.assignment.create's job, in the trace).
+matching_latency_seconds = meter.create_histogram(
+    "matching_latency_seconds", description="Time to decide and publish a driver match outcome", unit="s"
+)
+
 
 async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
+    match_start = time.monotonic()
     db = SessionLocal()
     try:
         order_id = event["orderId"]
@@ -57,6 +73,8 @@ async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
                 {"orderId": order_id, "requestId": request_id, "reason": str(exc)},
                 request_id,
             )
+            assignment_failure_total.add(1, {"reason": "no_drivers_available"})
+            matching_latency_seconds.record(time.monotonic() - match_start, {"outcome": "failure"})
             return
         finally:
             otel_context.detach(db_token)
@@ -67,6 +85,8 @@ async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
             {"orderId": order_id, "driverId": str(assignment.driver_id), "requestId": request_id},
             request_id,
         )
+        assignment_success_total.add(1)
+        matching_latency_seconds.record(time.monotonic() - match_start, {"outcome": "success"})
     except Exception as exc:
         # Anything unexpected (not the two ConflictError cases above) —
         # treat it the same as "couldn't assign a driver" so the saga
@@ -77,6 +97,8 @@ async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
             {"orderId": event.get("orderId"), "requestId": request_id, "reason": str(exc)},
             request_id,
         )
+        assignment_failure_total.add(1, {"reason": "unexpected_error"})
+        matching_latency_seconds.record(time.monotonic() - match_start, {"outcome": "failure"})
     finally:
         db.close()
 

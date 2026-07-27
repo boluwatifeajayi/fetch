@@ -13,6 +13,9 @@ class Settings(BaseSettings):
 
     # Where spans are sent (OTLP/HTTP) — the Collector, not Jaeger directly.
     otel_exporter_otlp_endpoint: str = "http://localhost:4318/v1/traces"
+    # Where metrics are sent (OTLP/HTTP) — the Collector, not Prometheus
+    # directly.
+    otel_exporter_otlp_metrics_endpoint: str = "http://localhost:4318/v1/metrics"
 
     class Config:
         env_file = ".env"

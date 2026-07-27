@@ -4,6 +4,19 @@
 // (and a real queue/worker, not synchronous HTTP) when that's needed.
 
 import type { Logger } from 'pino';
+import { meter } from '../config/metrics.js';
+
+const notificationsSentTotal = meter.createCounter('notifications_sent_total', {
+  description: 'Notifications successfully sent',
+});
+// Stays at zero until sendPush/sendEmail/sendSms below are real provider
+// integrations that can actually fail — the stubs always "succeed" by
+// design (see the module doc comment). Defined now, not added later,
+// so the metric exists and this file doesn't need touching again the
+// day a real provider goes in.
+const notificationsFailedTotal = meter.createCounter('notifications_failed_total', {
+  description: 'Notifications that failed to send',
+});
 
 export type NotificationChannel = 'push' | 'email' | 'sms';
 
@@ -44,7 +57,14 @@ const senders: Record<NotificationChannel, typeof sendPush> = {
 
 export function dispatchNotification(request: NotificationRequest, log: Logger): NotificationResult {
   const send = senders[request.channel];
-  send(request.userId, request.type, request.payload, log);
+  const attributes = { channel: request.channel, type: request.type };
+  try {
+    send(request.userId, request.type, request.payload, log);
+    notificationsSentTotal.add(1, attributes);
+  } catch (err) {
+    notificationsFailedTotal.add(1, attributes);
+    throw err;
+  }
 
   return {
     channel: request.channel,
