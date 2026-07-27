@@ -217,6 +217,34 @@ Writes (`PATCH /restaurants/{id}`, create/update menu items) invalidate the rele
 
 The cache is treated as a pure optimization, not a dependency: every function in `restaurant-service/app/core/cache.py` fails open (falls back to Postgres, logs a warning) on any Redis error — a Redis outage degrades the service back to "always hits Postgres," it never breaks it.
 
+### Rate Limiting (Gateway, Redis, sliding window)
+
+Every request hits the gateway before it reaches a downstream service, so that's where rate limiting lives — one shared policy layer instead of duplicating limiter logic across 6 backends. Backed by its own Redis keyspace (`REDIS_URL` DB 1 — separate from restaurant-service's cache on DB 0, so nothing shared or accidentally invalidated between them).
+
+**Sliding window, not fixed window**: a naive fixed-window counter (reset every N seconds) lets a client burst up to 2x its limit by timing requests around the reset boundary. Instead, every accepted request becomes a member of a Redis sorted set (`ZADD`, scored by its own timestamp); each check first evicts anything older than the window (`ZREMRANGEBYSCORE`) then counts what's left (`ZCARD`) — the window continuously slides with wall-clock time, no boundary to game. The whole evict-count-conditionally-add sequence runs as one Lua script (`EVAL`), not four separate round trips, so it's atomic: two concurrent requests from the same client can't both read "4 of 5 used" and both get admitted.
+
+**Route policies, not one global number** (`gateway/src/middleware/rate-limit.ts`), matched top-to-bottom by path + method:
+
+| Rule | Match | Limit |
+|---|---|---|
+| `auth-write` | `POST /auth/login`, `POST /auth/signup` | 10 / 60s — these are brute-force targets |
+| `orders-write` | `POST /orders` | 20 / 60s — a write with real downstream cost, kicks off the whole saga |
+| `default` | everything else | 100 / 60s |
+
+`/health/*` is deliberately mounted *before* the rate limiter in `app.ts` — orchestrators poll liveness/readiness frequently, and throttling those would turn a Redis blip into a false "unhealthy" signal.
+
+Client identity is IP (`req.ip`) — good enough for this project; a real authenticated system would key on user ID or API key instead, since IP is shared by everyone behind the same NAT. No `trust proxy` setting: the gateway is the first hop in this deployment, so `req.ip` is the genuine peer address, not a spoofable header.
+
+**Fail open on a Redis outage** — a rate limiter that takes the gateway down when its own backing store hiccups is worse than no rate limiter at all. The Redis client (`gateway/src/config/redis.ts`) is configured with `enableOfflineQueue: false` and `maxRetriesPerRequest: 1` specifically so a command issued during an outage rejects immediately instead of hanging — `rate-limit.ts` catches that rejection, lets the request through, logs a warning, and increments `rate_limiter_fail_open_total{rule}` (deliberately a separate counter from `rate_limit_rejected_total{rule}` — one means "clients are being throttled as designed," the other means "throttling isn't happening at all right now," and an operator needs to tell those apart at a glance). The client keeps retrying its own reconnection in the background, so rate limiting resumes on its own once Redis comes back — no restart needed.
+
+**Verified live**, all against the real gateway and a real Redis instance:
+- Sent 5 requests to a generic route (default rule, limit 100) — all `200`, `ZCARD` on the Redis key read back exactly `5`
+- Sent 15 `POST /auth/login` requests (limit 10) — the first 10 succeeded, the last 5 came back `429` with `Retry-After: 60` and a JSON body naming the rule and limit; `rate_limit_rejected_total{rule="auth-write"}` read back exactly `5`
+- Waited out the full 60s window (confirmed via the Redis key's `TTL` reaching `0`, i.e. actually expiring, not just assumed) — the next request succeeded again
+- Stopped Redis and sent 20 more requests to the same rate-limited route (well over its limit of 10) — all 20 succeeded, each logged `"rate limiter: Redis unavailable, failing open"`, and `rate_limiter_fail_open_total{rule="auth-write"}` read back exactly `20`
+- Restarted Redis — rate limiting resumed automatically on the very next request (first 10 succeeded, the 11th–15th came back `429`), no gateway restart involved
+- Confirmed `POST /orders` and `GET /orders/:id` land in different buckets (`orders-write` vs `default`) — method-aware matching, not just path matching
+
 ### Async Messaging & the Order Saga
 
 `order-service`, `payment-service`, `driver-matching-service`, and `notification-service` are wired together over a single durable RabbitMQ topic exchange, **`saga-events`**, using the **Saga pattern — choreography style**: no central orchestrator, each service reacts to the previous step's event and publishes its own next event.

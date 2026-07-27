@@ -9,6 +9,7 @@ services:
       - driver-matching-service
       - payment-service
       - notification-service
+      - redis
     environment:
       PORT: 3000
       NODE_ENV: production
@@ -20,6 +21,8 @@ services:
       DRIVER_SERVICE_URL: http://driver-matching-service:3004
       PAYMENT_SERVICE_URL: http://payment-service:3005
       NOTIFICATION_SERVICE_URL: http://notification-service:3006
+      # DB 1 — separate keyspace from restaurant-service's cache on DB 0.
+      REDIS_URL: redis://redis:6379/1
     ports:
       - "3000:3000"
     # Compose only supports one healthcheck per service (unlike K8s's

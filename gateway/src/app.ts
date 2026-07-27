@@ -6,6 +6,7 @@ import proxyRoutes from './routes/proxy.routes.js';
 import { requestId } from './middleware/request-id.js';
 import { tracingMiddleware } from './middleware/tracing.js';
 import { metricsMiddleware } from './middleware/metrics.js';
+import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import { errorHandler } from './middleware/error-handler.js';
 
 const app: Express = express();
@@ -36,6 +37,11 @@ app.use((req, res, next) => {
 
 // Routes
 app.use('/health', healthRoutes);
+
+// After health (orchestrators poll /health/live and /health/ready
+// frequently — those must never be subject to throttling), before the
+// proxy routes it's meant to guard.
+app.use(rateLimitMiddleware);
 
 // Proxy routes — the gateway itself owns no business logic. Every path
 // below this line is just forwarded to the service that actually owns it.
