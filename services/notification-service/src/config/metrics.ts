@@ -1,11 +1,10 @@
 // Sets up the OpenTelemetry Metrics SDK — see gateway's identical-in-
-// spirit config/metrics.ts for the full rationale. No histograms in
-// this service's metric set (just two counters), so no custom `views`
-// needed here.
+// spirit config/metrics.ts for the full rationale (custom histogram
+// bucket boundaries especially).
 // Named imports, not default-import-then-destructure — see order-
 // service's config/metrics.ts for why (verified live: fails under tsx
 // specifically).
-import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import { MeterProvider, PeriodicExportingMetricReader, AggregationType } from '@opentelemetry/sdk-metrics';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
@@ -15,6 +14,10 @@ const SERVICE_NAME = 'notification-service';
 const OTLP_METRICS_ENDPOINT =
   process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT || 'http://localhost:4318/v1/metrics';
 
+// Prometheus client libraries' own long-standing default HTTP latency
+// buckets — same as gateway's, for Dashboard 2 (Service Health).
+const HTTP_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10];
+
 const provider = new MeterProvider({
   resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME }),
   readers: [
@@ -22,6 +25,15 @@ const provider = new MeterProvider({
       exporter: new OTLPMetricExporter({ url: OTLP_METRICS_ENDPOINT }),
       exportIntervalMillis: 5000,
     }),
+  ],
+  views: [
+    {
+      instrumentName: 'http_request_duration_seconds',
+      aggregation: {
+        type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
+        options: { boundaries: HTTP_LATENCY_BUCKETS_SECONDS },
+      },
+    },
   ],
 });
 metrics.setGlobalMeterProvider(provider);

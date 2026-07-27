@@ -4,6 +4,18 @@ import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentele
 import { logger } from '../config/logger.js';
 import { validateEvent } from './schema-validator.js';
 import { tracer } from '../config/tracing.js';
+import { meter } from '../config/metrics.js';
+
+// Generic "how many events are actually moving through this system"
+// counter, for Dashboard 3 (Messaging) — see payment-service's
+// events_published_total for the full rationale. Safe to import
+// config/metrics.js's pre-bound meter directly here (unlike schema-
+// validator.ts): publisher.ts only ever loads in the main server.ts
+// process, never in the outbox-publisher's — see poller.ts's own,
+// separate events_published_total for that process's publishes.
+const eventsPublishedTotal = meter.createCounter('events_published_total', {
+  description: 'Events successfully published to RabbitMQ',
+});
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -122,6 +134,7 @@ function publish(routingKey: string, orderId: string, payload: object, requestId
       persistent: true,
       headers,
     });
+    eventsPublishedTotal.add(1, { routing_key: routingKey });
     logger.info({ routingKey, orderId, eventId, requestId }, `published ${routingKey}`);
   } catch (err) {
     span.recordException(err as Error);

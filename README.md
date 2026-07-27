@@ -142,11 +142,14 @@ Full catalog:
 | Service | Metric | Type |
 |---|---|---|
 | gateway | `http_requests_total`, `http_request_duration_seconds` | Counter, Histogram |
-| order-service | `orders_created_total`, `orders_confirmed_total`, `orders_cancelled_total`, `saga_duration_seconds` | Counter ×3, Histogram |
-| order-service (outbox-publisher) | `outbox_backlog`, `outbox_publish_success_total`, `outbox_publish_failure_total` | Gauge, Counter ×2 |
-| payment-service | `payments_charged_total`, `refunds_total`, `retry_count_total`, `dlq_count_total`, `inbox_duplicates_prevented_total` | Counter ×5 |
-| driver-matching-service | `assignment_success_total`, `assignment_failure_total`, `matching_latency_seconds` | Counter ×2, Histogram |
-| notification-service | `notifications_sent_total`, `notifications_failed_total` | Counter ×2 |
+| order-service | `orders_created_total`, `orders_confirmed_total`, `orders_cancelled_total`, `saga_duration_seconds`, `http_requests_total`, `http_request_duration_seconds`, `events_published_total`, `events_consumed_total`, `inbox_duplicates_prevented_total`, `contract_validation_failures_total`, `event_schema_version_total` | Counter ×8, Histogram ×2 |
+| order-service (outbox-publisher) | `outbox_backlog`, `outbox_publish_success_total`, `outbox_publish_failure_total`, `events_published_total`, `event_schema_version_total` | Gauge, Counter ×4 |
+| payment-service | `payments_charged_total`, `refunds_total`, `retry_count_total`, `dlq_count_total`, `inbox_duplicates_prevented_total`, `http_requests_total`, `http_request_duration_seconds`, `events_published_total`, `events_consumed_total`, `contract_validation_failures_total`, `event_schema_version_total` | Counter ×9, Histogram |
+| driver-matching-service | `assignment_success_total`, `assignment_failure_total`, `matching_latency_seconds`, `http_requests_total`, `http_request_duration_seconds`, `events_published_total`, `events_consumed_total`, `contract_validation_failures_total`, `event_schema_version_total` | Counter ×7, Histogram ×2 |
+| notification-service | `notifications_sent_total`, `notifications_failed_total`, `http_requests_total`, `http_request_duration_seconds`, `events_consumed_total`, `event_schema_version_total` | Counter ×4, Histogram |
+| infra (Prometheus exporters, not app code) | RabbitMQ (`rabbitmq_queue_messages_ready`, `rabbitmq_connections`, ...), PostgreSQL (`pg_stat_database_numbackends`, ...), Redis (`redis_connected_clients`, `redis_memory_used_bytes`), cAdvisor (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`) | — |
+
+Every `http_requests_total`/`http_request_duration_seconds` uses a normalized `route` label (`/orders/:id`, not `/orders/wowcu70ikx14qje1dep6h2nj`) — the raw resolved path was tried first and verified live to blow up cardinality (every order/driver ID became its own label value), so every service normalizes it: a regex placeholder swap for the three Node services (gateway, order-service, notification-service), Starlette's matched route template (`request.scope["route"].path`) for the two FastAPI services, which is more precise since it's the actual route definition rather than a guess.
 
 **Verified live**, all against Prometheus's real query API, not assumed from the code:
 - Placed 3 real orders (2 succeeded, 1 forced to fail by exhausting available drivers) — `orders_created_total` read back exactly `3`, `orders_confirmed_total` exactly `2`, `orders_cancelled_total` exactly `1`; `orders_confirmed_total / orders_created_total` (success rate) computed to `0.667`, matching reality
@@ -154,6 +157,39 @@ Full catalog:
 - **Gauge behavior specifically**: stopped RabbitMQ, created 2 orders (outbox writes still succeed — see the Outbox pattern above), `outbox_backlog` read `2`; restarted RabbitMQ, watched the publisher drain the backlog, `outbox_backlog` read `0` again
 - `payments_charged_total`, `refunds_total`, `assignment_success_total`/`assignment_failure_total`, and `notifications_sent_total` (broken down by event type) all matched the real event counts from the same 3 orders exactly
 - Redelivered a duplicate event and published a synthetic poison event directly to RabbitMQ — `inbox_duplicates_prevented_total` and `dlq_count_total` both incremented with the correct labels
+
+### Grafana Dashboards & Alerts
+
+Metrics sitting in Prometheus are only useful if someone's looking at them. **Grafana** (`http://localhost:3100`, anonymous viewer access — no login needed to browse) turns them into 5 dashboards that mirror Fetch's actual architecture, not a generic "CPU and memory" template. Everything is provisioned as code (`infra/grafana/provisioning/`, `infra/grafana/dashboards/`) — datasource, dashboards, and alert rules are all files Grafana reads on startup/poll, never manual UI clicks, since this environment has no browser access to click with anyway.
+
+Two infra additions feed the last two dashboards:
+- **RabbitMQ**: the `rabbitmq:4-management` image ships `rabbitmq_prometheus` enabled by default (port `15692`) — no separate exporter container. Per-queue depth (needed to tell the retry queue, DLQ, and each service's saga-events queue apart) requires `prometheus.return_per_object_metrics = true`, set via `infra/rabbitmq/rabbitmq.conf`, since the plugin's default is cluster-wide aggregates only.
+- **PostgreSQL / Redis / containers**: `postgres-exporter` (connects as the admin user, so one scrape covers all 5 per-service databases), `redis-exporter`, and `cadvisor` — deliberately minimal config (no privileged mode, no extra device mounts) since Dashboard 5 is meant to stay lightweight. cAdvisor on Docker Desktop for Mac can't resolve container *names* through the VM's `docker.sock` passthrough (a known upstream limitation, not something fixable from compose) — its CPU/memory panels are grouped by raw container ID instead, with a panel description pointing at `docker ps --no-trunc` to correlate one.
+
+| # | Dashboard | What it answers |
+|---|---|---|
+| 1 | **Executive Overview** | Orders created/confirmed/cancelled, success rate, average saga duration — the TV-on-the-wall view. |
+| 2 | **Service Health** | Per-service p50/p95/p99 latency (gateway, order, payment, driver-matching, notification), request rate, error rate — all sliced by the `exported_job` label (see below). |
+| 3 | **Messaging** | Events published/consumed per sec, retry queue usage, DLQ arrivals by category, inbox duplicates prevented, outbox backlog, queue depth, contract validation failures, poison messages by category, event schema version usage — the dashboard for an incident. |
+| 4 | **Saga Dashboard** | The lifecycle funnel (created → charged → assigned → notified) as a bar gauge, average saga duration, cancellation %, refund %, and failure points broken down by reason/category — where orders actually get stuck. |
+| 5 | **Infrastructure** | PostgreSQL connections per database, RabbitMQ connections/ready-messages, Redis clients/memory, container CPU/memory — kept intentionally thin, since Fetch is about distributed systems, not Kubernetes administration. |
+
+One label quirk worth knowing before writing new panels: the OTel Collector's Prometheus exporter can't use `job` for per-service identity (Prometheus's own scrape-job name already owns that label, always `otel-collector`) — it renames the original OTLP resource's `service.name` to **`exported_job`** instead. Every per-service panel in Dashboards 2–4 groups or filters on `exported_job`, not `job`.
+
+**Alerts (light introduction, not a full strategy)** — 3 examples in `infra/grafana/provisioning/alerting/`, one per severity tier, each routed to a different placeholder contact point (`contact-points.yaml` — real Slack webhook / email / PagerDuty integration key needed before these do anything outside a demo):
+
+| Alert | Condition | Routes to |
+|---|---|---|
+| DLQ has messages | `sum(dlq_count_total) > 0` | Slack |
+| Order success rate below 95% | `100 * confirmed/created < 95` for 5m | Email |
+| Outbox backlog above 100 | `outbox_backlog > 100` for 1m | PagerDuty |
+
+**Verified live** — the dashboards were made to move, not just built and trusted:
+- Placed 6 real orders (3 succeeded end-to-end, 3 auto-cancelled by exhausting available drivers, 1 manually cancelled) — Dashboard 1's cards and Dashboard 4's funnel all updated to match exactly (`orders_created_total`, `orders_confirmed_total`, `payments_charged_total`, `assignment_success_total`, `notifications_sent_total{type="ORDER_CONFIRMED"}`, `refunds_total`)
+- Stopped RabbitMQ, placed 5 more orders (outbox writes still succeed), `outbox_backlog` climbed 0 → 5; restarted RabbitMQ, watched it drain back to `0`
+- Stopped Postgres, published a synthetic `order.created` event directly to RabbitMQ so payment-service would hit a real `OperationalError` mid-processing — `retry_count_total` incremented and the message sat in `payment-service.retry.30s` (queue depth `1`); restarted Postgres, the 30s delay elapsed, the retry queue drained back to `0`
+- Published a second synthetic event with a malformed `amount` field — `dlq_count_total{category="SchemaViolation"}` incremented, and the "DLQ has messages" alert flipped from `inactive` to `pending` within one evaluation cycle
+- Fired 200 concurrent requests at the gateway — `sum(rate(http_requests_total[1m]))` and Dashboard 2's p95 latency panel both moved in response within one scrape interval
 
 ### Resilience: timeouts, retries, circuit breaker
 
@@ -352,7 +388,7 @@ From the repo root:
 
 This does the whole sequence for you: starts Postgres/Redis/RabbitMQ/Jaeger/the OTel Collector/Prometheus via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
 
-Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`; Prometheus at `http://localhost:9090`.
+Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`; Prometheus at `http://localhost:9090`; Grafana at `http://localhost:3100` (anonymous viewer access — no login needed, `admin`/`admin` for the admin account).
 
 ### Running a single service manually
 

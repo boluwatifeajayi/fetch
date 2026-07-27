@@ -24,6 +24,16 @@ const outboxPublishSuccessTotal = meter.createCounter('outbox_publish_success_to
 const outboxPublishFailureTotal = meter.createCounter('outbox_publish_failure_total', {
   description: 'Outbox publish attempts that failed (schema violation or broker unreachable)',
 });
+// Generic "how many events are actually moving through this system"
+// counter, for Dashboard 3 (Messaging) — see payment-service's
+// events_published_total for the full rationale. Distinct from
+// outbox_publish_success_total above: that one is specifically about
+// the outbox's own reliability story (did this row make it out); this
+// one is the uniform per-routing-key count Dashboard 3 sums across
+// every producer in the system, outbox or not.
+const eventsPublishedTotal = meter.createCounter('events_published_total', {
+  description: 'Events successfully published to RabbitMQ',
+});
 // Gauge, not a counter — this is current state ("how many rows are
 // waiting right now"), which can go up or down, unlike the two counters
 // above. Observable (callback-based) rather than something code calls
@@ -107,7 +117,8 @@ async function pollOnce(): Promise<void> {
           headers,
         });
         await outboxRepository.markPublished(row.id);
-        outboxPublishSuccessTotal.add(1, { routingKey: row.routingKey });
+        outboxPublishSuccessTotal.add(1, { routing_key: row.routingKey });
+        eventsPublishedTotal.add(1, { routing_key: row.routingKey });
         logger.info(
           { outboxId: row.id, eventId: row.eventId, routingKey: row.routingKey },
           'outbox event published'
@@ -115,7 +126,7 @@ async function pollOnce(): Promise<void> {
       } catch (err) {
         span.recordException(err as Error);
         span.setStatus({ code: SpanStatusCode.ERROR });
-        outboxPublishFailureTotal.add(1, { routingKey: row.routingKey });
+        outboxPublishFailureTotal.add(1, { routing_key: row.routingKey });
         await outboxRepository.recordFailedAttempt(row.id, (err as Error).message);
         if (err instanceof SchemaContractViolationError) {
           logger.error(

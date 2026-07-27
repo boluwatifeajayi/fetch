@@ -5,6 +5,7 @@ import healthRoutes from './routes/health.routes.js';
 import orderRoutes from './routes/order.routes.js';
 import { requestId } from './middleware/request-id.js';
 import { tracingMiddleware } from './middleware/tracing.js';
+import { metricsMiddleware } from './middleware/metrics.js';
 import { errorHandler } from './middleware/error-handler.js';
 
 const app: Express = express();
@@ -13,6 +14,7 @@ app.use(helmet());
 app.use(cors());
 app.use(requestId);
 app.use(tracingMiddleware);
+app.use(metricsMiddleware);
 app.use((req, res, next) => {
   const start = Date.now();
   res.on('finish', () => {

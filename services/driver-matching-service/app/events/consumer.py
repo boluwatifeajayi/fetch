@@ -34,6 +34,9 @@ assignment_failure_total = meter.create_counter(
 matching_latency_seconds = meter.create_histogram(
     "matching_latency_seconds", description="Time to decide and publish a driver match outcome", unit="s"
 )
+events_consumed_total = meter.create_counter(
+    "events_consumed_total", description="Events received by this consumer"
+)
 
 
 async def _handle_payment_succeeded(event: dict, request_id: str) -> None:
@@ -131,6 +134,7 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
             attributes={"messaging.system": "rabbitmq", "messaging.destination": message.routing_key},
         )
         otel_token = otel_context.attach(trace.set_span_in_context(span, parent_context))
+        events_consumed_total.add(1, {"routing_key": message.routing_key})
         try:
             # Defense-in-depth: validates against the shared JSON Schema
             # contract before doing anything with this event, in case the

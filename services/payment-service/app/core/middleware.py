@@ -1,4 +1,5 @@
 import logging
+import time
 import uuid
 
 from opentelemetry import context as otel_context
@@ -9,9 +10,47 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from app.core.logging import request_id_var
+from app.core.metrics import meter
 from app.core.tracing import propagator, tracer
 
 logger = logging.getLogger(__name__)
+
+# Same RED-metrics pattern as gateway's Node middleware.ts — Dashboard 2
+# (Service Health) reads this uniformly across every service.
+_http_requests_total = meter.create_counter("http_requests_total", description="Total HTTP requests handled")
+_http_request_duration_seconds = meter.create_histogram(
+    "http_request_duration_seconds", description="HTTP request duration in seconds", unit="s"
+)
+
+
+class MetricsMiddleware(BaseHTTPMiddleware):
+    """Records http_requests_total/http_request_duration_seconds for
+    every request — a separate middleware from TracingMiddleware
+    (distinct signal, same request lifecycle), registered alongside it."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        start = time.monotonic()
+        response = await call_next(request)
+        duration_seconds = time.monotonic() - start
+        # request.scope["route"] is populated by Starlette's routing layer
+        # during call_next() (route matching happens inside the app, which
+        # this middleware wraps) — .path there is the route *template*
+        # ("/payments/{transaction_id}"), not the resolved URL. Verified
+        # live that without this, every unique transaction ID became its
+        # own `route` label value — an unbounded-cardinality trap. Falls
+        # back to the raw path only for unmatched routes (404s), where
+        # cardinality is bounded by actual bad/typo traffic, not normal
+        # volume.
+        route_obj = request.scope.get("route")
+        route = route_obj.path if route_obj is not None else request.url.path
+        attributes = {
+            "method": request.method,
+            "route": route,
+            "status": str(response.status_code),
+        }
+        _http_requests_total.add(1, attributes)
+        _http_request_duration_seconds.record(duration_seconds, attributes)
+        return response
 
 
 class TracingMiddleware(BaseHTTPMiddleware):

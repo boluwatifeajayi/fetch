@@ -1,0 +1,13 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    # Fixed, not auto-generated — the alert rules under provisioning/
+    # alerting/ reference this datasource by UID, and that has to be a
+    # value we control, not one Grafana assigns on first boot.
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
