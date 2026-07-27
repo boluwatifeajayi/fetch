@@ -6,8 +6,10 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch server.ts",
+    "worker": "tsx watch worker.ts",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "start:worker": "node dist/worker.js"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.1",

@@ -5,7 +5,7 @@
 //
 // This is the main HTTP/consumer process's meter (server.ts) — the
 // outbox-publisher is a genuinely separate OS process with its own
-// meter and its own service.name, see config/metrics-outbox.ts.
+// meter and its own service.name, see config/metrics-worker.ts.
 // Named imports, not default-import-then-destructure — verified live
 // that pattern fails under tsx specifically (works under plain Node's
 // ESM loader, but tsx's dev-mode CJS/ESM interop resolves this

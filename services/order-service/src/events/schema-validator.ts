@@ -34,18 +34,24 @@ import { metrics } from '@opentelemetry/api';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // services/order-service/src/events -> repo root is 4 levels up
-// (events -> src -> order-service -> services -> fetch).
-const SCHEMA_DIR = path.resolve(__dirname, '../../../../shared/events');
+// (events -> src -> order-service -> services -> fetch) — true in local
+// dev, where this file runs from inside the actual monorepo checkout,
+// but NOT inside a Docker image: the build only copies this one
+// service's directory, so the same relative climb runs out of parent
+// directories entirely. SCHEMA_DIR lets the Dockerfile override this
+// with wherever it actually staged a copy of shared/events instead of
+// trying to recreate the exact same directory depth artificially.
+const SCHEMA_DIR = process.env.SCHEMA_DIR || path.resolve(__dirname, '../../../../shared/events');
 
 const ajv = new Ajv({ allErrors: true });
 const compiledValidators = new Map<string, ValidateFunction>();
 
 // metrics.getMeter() here, not an imported `meter` singleton from
-// config/metrics.js — this module is loaded by BOTH the main
-// server.ts process (config/metrics.js, service.name "order-service")
-// AND the separate outbox-publisher process via poller.ts
-// (config/metrics-outbox.js, service.name "order-service-outbox-
-// publisher"). Importing one specific config's pre-bound meter would
+// config/metrics.js — this module is loaded by BOTH the API process
+// (config/metrics.js, service.name "order-service") AND the separate
+// worker process via poller.ts/consumer.ts (config/metrics-worker.js,
+// service.name "order-service-worker"). Importing one specific config's
+// pre-bound meter would
 // hardcode the wrong provider whenever this file loads inside the
 // *other* process — setGlobalMeterProvider() last-write-wins
 // process-wide, so it would silently relabel every metric that process

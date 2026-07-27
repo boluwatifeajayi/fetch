@@ -45,15 +45,17 @@ Every service is a saga/messaging participant potential, but only the ones that 
 
 ## Services
 
-| Service | Stack | Port | Database | RabbitMQ |
-|---|---|---|---|---|
-| `gateway` | Node.js / Express / TS | `3000` | — | — |
-| `auth-service` | Node.js / Express / TS | `3001` | `auth_db` | — |
-| `restaurant-service` | Python / FastAPI | `3002` | `restaurant_db` | — |
-| `order-service` | Node.js / Express / TS | `3003` | `order_db` | publishes `order.*`, consumes `driver.assigned`, `payment.refunded` |
-| `driver-matching-service` | Python / FastAPI | `3004` | `driver_db` | consumes `payment.succeeded`, publishes `driver.*` |
-| `payment-service` | Python / FastAPI | `3005` | `payment_db` | consumes `order.created`, `driver.assignment_failed`, publishes `payment.*` |
-| `notification-service` | Node.js / Express / TS | `3006` | — | consumes `order.created`, `order.confirmed`, `order.cancelled` |
+Four of these are actually two processes each — an **API** (HTTP only) and a **worker** (every piece of async work: RabbitMQ consumers, and for order-service, the outbox publisher too) — same codebase, different entry point/command, run and scaled independently. See [Workers: API / Worker Process Separation](#workers-api--worker-process-separation) for why and how.
+
+| Service | Stack | API Port | Worker Port | Database | RabbitMQ |
+|---|---|---|---|---|---|
+| `gateway` | Node.js / Express / TS | `3000` | — | — | — |
+| `auth-service` | Node.js / Express / TS | `3001` | — | `auth_db` | — |
+| `restaurant-service` | Python / FastAPI | `3002` | — | `restaurant_db` | — |
+| `order-service` | Node.js / Express / TS | `3003` | `3013` | `order_db` | worker publishes `order.*`, consumes `driver.assigned`, `payment.refunded` |
+| `driver-matching-service` | Python / FastAPI | `3004` | `3014` | `driver_db` | worker consumes `payment.succeeded`, publishes `driver.*` |
+| `payment-service` | Python / FastAPI | `3005` | `3015` | `payment_db` | worker consumes `order.created`, `driver.assignment_failed`, publishes `payment.*` |
+| `notification-service` | Node.js / Express / TS | `3006` | `3016` | — | worker consumes `order.created`, `order.confirmed`, `order.cancelled` |
 
 ### Infrastructure
 
@@ -413,6 +415,50 @@ Four unrelated things bundled under one name: fail fast on bad config, don't tru
 
 ---
 
+## Workers: API / Worker Process Separation
+
+Before this phase, `order-service` (say) was one process doing three unrelated jobs: serving HTTP, consuming RabbitMQ events, and — via the outbox pattern — publishing them. That's fine until traffic on one of those jobs spikes: 10,000 RabbitMQ events/min makes the process CPU-bound, and suddenly HTTP responses slow down too, even though the API itself was never the bottleneck. Two workloads sharing one process means you can't scale, restart, or reason about them independently.
+
+The fix is the industry-standard one: split each service into an **API** process (HTTP only — request validation, authentication, business commands, immediate responses) and a **worker** process (every piece of async work — RabbitMQ consumers, and for order-service, the outbox publisher too). Same codebase, same Docker image, a different entry point and command:
+
+```
+Before                              After
+
+order-service                       order-api              order-worker
+├── HTTP API                        └── HTTP only           ├── Outbox Publisher
+├── RabbitMQ Consumer                                        └── RabbitMQ Consumer
+└── Outbox Publisher
+```
+
+order-service already had a head start here — the outbox publisher ran as its own process (`outbox-publisher.ts`) since the Outbox pattern's own phase. This is that idea taken one step further: the saga consumer (and the `order.confirmed`/`order.cancelled` publishing it triggers) moves out of the API too, and the two async pieces are consolidated into one `worker.ts` entry point rather than staying as separate processes — matching the "one clear responsibility" framing this phase is about, without multiplying the number of moving parts further than necessary.
+
+**What moved out of each API, concretely:**
+- **order-api**: no RabbitMQ connection of any kind. `POST /orders` writes the order row and its outbox row in one Postgres transaction, same as before the split — publishing that row is entirely `order-worker`'s job.
+- **payment-api** / **driver-api**: pure Postgres CRUD. Charging, refunding, and driver assignment are saga-consumer-triggered, and that consumer is now worker-only — confirmed by grepping both services' HTTP routes for a direct `publish_event`/`messaging.` call before making this change: there wasn't one.
+- **notification-api**: keeps its one real HTTP route (`POST /notifications`, direct/manual sends) but no longer touches RabbitMQ — the order-lifecycle consumer is worker-only.
+
+**Metrics and tracing are genuinely separate per process**, not just conceptually — each worker gets its own `MeterProvider`/`TracerProvider` with a distinct `service.name` (`order-service-worker`, `payment-service-worker`, `driver-matching-service-worker`, `notification-service-worker`), so Jaeger and the Grafana dashboards show them as their own nodes rather than merging worker spans into the API's. Business metrics split naturally along the same line: API processes report `http_requests_total`/`http_request_duration_seconds` (Dashboard 2 — Service Health); workers report `events_consumed_total`, `retry_count_total`, `dlq_count_total`, `outbox_backlog`, `outbox_publish_*_total` (Dashboard 3 — Messaging) — no new dashboard queries needed, the `exported_job` label just got more precise.
+
+One real bug caught making this change: `notification.service.ts`'s `dispatchNotification()` is called from *both* the API's controller (direct `POST /notifications`) and the worker's consumer — a genuinely shared module across two now-separate processes, the same class of hazard the Outbox phase's `schema-validator.ts` already had a fix for (`metrics.getMeter()` called directly against `@opentelemetry/api`, deferring to whichever provider is registered in the calling process, instead of importing one process's pre-bound `meter` singleton and silently mislabeling the other's metrics). Applied the identical fix here before it ever shipped.
+
+**Workers have no business HTTP surface at all** — just `/health/live`, `/health/ready`, `/health/startup`, served by a bare-bones Express/FastAPI app with no helmet, CORS, or rate-limiting (nothing there is reachable from a browser or worth hardening against). Readiness reflects what each worker actually depends on:
+- `order-worker`: Postgres, **two independent RabbitMQ connections** (the saga consumer/publisher and the outbox publisher each connect separately), and an `outbox_loop` check distinct from "is RabbitMQ connected" — it tracks the poll loop's own last-tick timestamp, catching a stuck `setInterval` callback that a pure connection-state check would miss entirely.
+- `payment-worker` / `driver-worker` / `notification-worker`: Postgres (where applicable) + RabbitMQ.
+
+payment-service's `/internal/poison-metrics` diagnostics endpoint moved from the API to the worker for the same reason: it reads an in-process sliding window (`app/core/poison_metrics.py`) that only the process actually consuming and classifying events ever populates — left on the API, it would just report empty forever.
+
+**Docker Compose**: each pair shares one `build:`, differing only in `command:` — e.g. `order-api` runs `["node", "dist/server.js"]`, `order-worker` runs `["node", "dist/worker.js"]`. Workers get no `container_name` and no published host port (both would break `docker compose up -d --scale payment-worker=3` — container names must be unique, and multiple replicas can't all bind the same host port); their healthcheck runs against the container's own internal `localhost` regardless.
+
+**A real, pre-existing bug this phase had to fix to even verify itself**: none of the 4 saga-participant services' Docker images actually worked before this change. Each one's `schema_validator` resolves `/shared/events` (the JSON Schema contracts every service validates against) via a hardcoded `parents[4]`-style climb from its own file — correct in local dev, where the full monorepo checkout is on disk, but a Docker build only ever copies the one service's directory, so the same climb runs out of parent directories and throws (`IndexError` in Python, silently wrong path in Node) the instant anything tried to publish or consume an event inside a container. Verified live: `payment-worker` crashed on startup with exactly this before the fix. Fixed by making every `schema_validator` resolve via an overridable `SCHEMA_DIR` environment variable, changing the 4 affected services' Docker build context to the repo root (needed so their Dockerfiles can `COPY shared/events` into the image at all), and setting `SCHEMA_DIR=/app/shared/events` in each Dockerfile. This was a blocking prerequisite for this phase's own verification (worker scaling, worker down/up), not scope creep — every one of the 4 services' worker containers would otherwise have crashed on first message.
+
+**Verified live**, all against real infrastructure — Postgres/RabbitMQ/RabbitMQ management API, real Docker containers, no simulation:
+- **Worker down, API unaffected**: killed `order-worker` outright, then placed 5 real orders through the gateway — all returned `201`, and `order-api`'s `/health/ready` stayed fully `UP` (it has no RabbitMQ dependency to lose). Confirmed via direct Postgres query: all 5 orders and their outbox rows were written (`OutboxEvent` unpublished count: 5) — nothing lost, just queued.
+- **Worker restarted, backlog drains automatically**: restarted `order-worker` — the outbox backlog drained to `0` within seconds with no manual intervention, and all 5 previously-stuck orders reached a terminal state (`CONFIRMED`/`CANCELLED`), completing the saga they'd been waiting on.
+- **Scaled `payment-worker` to 3 replicas** (`docker compose up -d --scale payment-worker=3`): confirmed 3 distinct consumer connections on `payment-service.saga-events` via `rabbitmqctl list_consumers`. Placed 6 real orders — RabbitMQ's competing-consumers distribution split them evenly, 2 per replica, confirmed via each container's own logs. Then published the *same* `eventId` 5 times directly to the exchange while all 3 replicas were live and competing for it: exactly **one** transaction was created (confirmed via Postgres), with the other 4 deliveries — landing across all 3 replicas, including the same replica that processed it first — each independently recognizing it as already-claimed via the Inbox pattern and skipping the charge. Scaled back to 1 replica afterward.
+- **Load isolation, both directions**: flooded RabbitMQ with 150 synthetic events for `order-worker` to process while hammering `order-api`'s `GET /orders/:id` — API latency stayed flat (~3-4ms, identical to its unloaded baseline) throughout, since the API process doesn't hold a RabbitMQ connection to contend with at all anymore. Conversely, fired 200 concurrent HTTP requests at `order-api` (completed in under a second) immediately followed by 3 real orders — all reached a terminal state within 1-2 seconds, confirming the preceding HTTP burst never touched the worker's own throughput.
+
+---
+
 ## Health Endpoints
 
 A single `GET /health` answers one question badly: "is the process alive" and "can it actually do its job right now" get conflated into one status, which is exactly backwards for how a container orchestrator needs to treat them — restarting a process that's alive but can't reach its database doesn't fix anything, and pulling a process out of the load balancer just because it's mid-boot is premature. Every service now exposes three separate endpoints instead, each answering a different question:
@@ -486,7 +532,8 @@ Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://
 cd services/auth-service   # or order-service / notification-service, or gateway/
 pnpm install
 cp .env.example .env
-pnpm run dev
+pnpm run dev      # API
+pnpm run worker   # worker — order-service and notification-service only (gateway/auth-service have none)
 ```
 
 **Python service** (`restaurant-service`, `driver-matching-service`, `payment-service`):
@@ -495,7 +542,8 @@ cd services/restaurant-service   # or driver-matching-service / payment-service
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-uvicorn app.main:app --reload --port 3002
+uvicorn app.main:app --reload --port 3004          # API
+uvicorn app.worker_main:app --reload --port 3014   # worker — driver-matching-service/payment-service only (restaurant-service has none); ports shown are driver-matching-service's, see the Services table for each service's actual API/worker port pair
 ```
 
 ### Infrastructure only
@@ -511,6 +559,11 @@ docker compose up --build
 ```
 (Remember the `auth-service` gap noted above — it isn't in the compose file yet, so run it locally alongside this.)
 
+Scale a worker independently of its API — see [Workers](#workers-api--worker-process-separation):
+```bash
+docker compose up -d --scale payment-worker=3 payment-worker
+```
+
 ---
 
 ## Project Structure
@@ -520,10 +573,10 @@ fetch/
 ├── services/
 │   ├── auth-service/            # Node/TS — :3001
 │   ├── restaurant-service/      # Python/FastAPI — :3002 (Redis cache-aside)
-│   ├── order-service/           # Node/TS — :3003 (retries, circuit breaker, saga publisher+consumer, outbox-publisher process)
-│   ├── driver-matching-service/ # Python/FastAPI — :3004 (saga consumer+publisher)
-│   ├── payment-service/         # Python/FastAPI — :3005 (saga consumer+publisher)
-│   └── notification-service/    # Node/TS — :3006 (saga consumer)
+│   ├── order-service/           # Node/TS — API :3003 (retries, circuit breaker), worker :3013 (saga publisher+consumer, outbox publisher — see server.ts vs worker.ts)
+│   ├── driver-matching-service/ # Python/FastAPI — API :3004, worker :3014 (saga consumer+publisher — see app/main.py vs app/worker_main.py)
+│   ├── payment-service/         # Python/FastAPI — API :3005, worker :3015 (saga consumer+publisher)
+│   └── notification-service/    # Node/TS — API :3006, worker :3016 (saga consumer)
 ├── gateway/                     # API Gateway — :3000
 ├── shared/
 │   └── events/                  # JSON Schema message contracts — single source of truth
@@ -538,7 +591,7 @@ fetch/
 │       └── prometheus.yml       # Scrapes the Collector's Prometheus exporter endpoint
 ├── .github/
 │   └── workflows/               # Per-service CI (path-filtered)
-├── docker-compose.yml           # Postgres, Redis, RabbitMQ, and 5 of 6 app services
+├── docker-compose.yml           # Postgres, Redis, RabbitMQ, and every app service except auth-service — order/driver/payment/notification each as an API + worker pair
 ├── start.sh                     # One-command local dev bootstrap (see Getting Started)
 └── README.md
 ```

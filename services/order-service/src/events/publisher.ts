@@ -3,17 +3,19 @@ import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
 import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { logger } from '../config/logger.js';
 import { validateEvent } from './schema-validator.js';
-import { tracer } from '../config/tracing.js';
-import { meter } from '../config/metrics.js';
+import { tracer } from '../config/tracing-worker.js';
+import { meter } from '../config/metrics-worker.js';
 import { config } from '../config/index.js';
 
 // Generic "how many events are actually moving through this system"
 // counter, for Dashboard 3 (Messaging) — see payment-service's
 // events_published_total for the full rationale. Safe to import
-// config/metrics.js's pre-bound meter directly here (unlike schema-
-// validator.ts): publisher.ts only ever loads in the main server.ts
-// process, never in the outbox-publisher's — see poller.ts's own,
-// separate events_published_total for that process's publishes.
+// config/metrics-worker.js's pre-bound meter directly here (unlike
+// schema-validator.ts): publisher.ts only ever loads in the worker
+// process now (this module is only ever exercised in reaction to a
+// consumed saga event — see consumer.ts) — see poller.ts's own,
+// separate events_published_total for the outbox's publishes, which
+// share this same process's meter but a distinct counter instance.
 const eventsPublishedTotal = meter.createCounter('events_published_total', {
   description: 'Events successfully published to RabbitMQ',
 });

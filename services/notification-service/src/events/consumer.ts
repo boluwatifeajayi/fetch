@@ -4,8 +4,8 @@ import { logger } from '../config/logger.js';
 import { dispatchNotification } from '../services/notification.service.js';
 import { parseOrderCreated } from './order-created.parser.js';
 import { validateEvent } from './schema-validator.js';
-import { tracer } from '../config/tracing.js';
-import { meter } from '../config/metrics.js';
+import { tracer } from '../config/tracing-worker.js';
+import { meter } from '../config/metrics-worker.js';
 import { config } from '../config/index.js';
 
 const eventsConsumedTotal = meter.createCounter('events_consumed_total', {

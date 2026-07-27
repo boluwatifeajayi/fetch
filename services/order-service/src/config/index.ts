@@ -10,6 +10,10 @@ dotenv.config();
 // naming the actual problem at startup.
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3003),
+  // The worker process (worker.ts) has no business HTTP surface — this
+  // is just where its own /health/* routes listen, a separate port
+  // since it's a genuinely separate container/process from the API.
+  WORKER_PORT: z.coerce.number().int().positive().default(3013),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required').regex(/^postgres(ql)?:\/\//, {
     message: 'DATABASE_URL must be a postgres:// or postgresql:// connection string',
@@ -34,6 +38,7 @@ function loadConfig() {
   const env = result.data;
   return {
     port: env.PORT,
+    workerPort: env.WORKER_PORT,
     nodeEnv: env.NODE_ENV,
     databaseUrl: env.DATABASE_URL,
     rabbitmqUrl: env.RABBITMQ_URL,

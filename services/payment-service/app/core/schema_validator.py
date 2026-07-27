@@ -21,15 +21,23 @@ duplicated per service in this system.
 """
 
 import json
+import os
 from pathlib import Path
 
 import jsonschema
 
-from app.core.metrics import meter
+from app.core.metrics_worker import meter
 
 # services/payment-service/app/core/schema_validator.py -> repo root is
-# 4 levels up (core -> app -> payment-service -> services -> fetch).
-SCHEMA_DIR = Path(__file__).resolve().parents[4] / "shared" / "events"
+# 4 levels up (core -> app -> payment-service -> services -> fetch) —
+# true in local dev, but not inside a Docker image: the build only
+# copies this one service's directory, so the same relative climb runs
+# out of parent directories entirely (verified live: IndexError on
+# parents[4]). SCHEMA_DIR lets the Dockerfile override this with
+# wherever it actually staged a copy of shared/events instead of trying
+# to recreate the exact same directory depth artificially.
+_env_schema_dir = os.environ.get("SCHEMA_DIR")
+SCHEMA_DIR = Path(_env_schema_dir) if _env_schema_dir else Path(__file__).resolve().parents[4] / "shared" / "events"
 
 # Both fed by the one choke point every event in this service passes
 # through (validate_event below), producer and consumer side alike —

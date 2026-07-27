@@ -8,8 +8,8 @@ import { publishOrderConfirmed, publishOrderCancelled } from './publisher.js';
 import * as orderService from '../services/order.service.js';
 import { InboxRepository } from '../repositories/inbox.repository.js';
 import { validateEvent } from './schema-validator.js';
-import { tracer } from '../config/tracing.js';
-import { meter } from '../config/metrics.js';
+import { tracer } from '../config/tracing-worker.js';
+import { meter } from '../config/metrics-worker.js';
 import { config } from '../config/index.js';
 
 const RABBITMQ_URL = config.rabbitmqUrl;

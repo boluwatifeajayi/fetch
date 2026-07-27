@@ -1,9 +1,9 @@
-// Same setup as ./tracing.ts, for the outbox-publisher process
-// specifically — a genuinely separate OS process from the HTTP server
-// (see src/outbox/poller.ts), so it needs its own TracerProvider, and a
-// distinct service.name ("order-service-outbox-publisher") so Jaeger
-// shows it as its own node in the trace rather than merging its spans
-// into "order-service"'s.
+// Same setup as ./tracing.ts, for the worker process specifically — a
+// genuinely separate OS process from the HTTP API (see worker.ts: it
+// runs the order-lifecycle consumer), so it needs its own
+// TracerProvider, and a distinct service.name
+// ("notification-service-worker") so Jaeger shows it as its own node in
+// the trace rather than merging its spans into "notification-service"'s.
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
@@ -12,7 +12,7 @@ import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import { trace, propagation } from '@opentelemetry/api';
 import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
-const SERVICE_NAME = 'order-service-outbox-publisher';
+const SERVICE_NAME = 'notification-service-worker';
 const OTLP_ENDPOINT = process.env.OTEL_EXPORTER_OTLP_ENDPOINT || 'http://localhost:4318/v1/traces';
 
 const provider = new NodeTracerProvider({

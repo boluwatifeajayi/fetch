@@ -1,4 +1,10 @@
-import asyncio
+"""The API half of the API/worker split: HTTP only — request
+validation, authentication, business commands, immediate responses.
+Every piece of async work (the saga consumer) now lives in
+worker_main.py, a genuinely separate process — this file owns no
+RabbitMQ connection of any kind.
+"""
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -20,17 +26,12 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
     TracingMiddleware,
 )
-from app.events.consumer import start_consumer
 
 logger = configure_logging("driver-matching-service")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Not awaited directly — the HTTP API works independently of
-    # RabbitMQ. This runs as a background task so a slow/unavailable
-    # broker never delays server startup.
-    asyncio.create_task(start_consumer())
     health.mark_started()
     yield
 

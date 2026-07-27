@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.core.event_versioning import NormalizedOrderCreated, parse_order_created
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.logging import request_id_var
-from app.core.metrics import meter
+from app.core.metrics_worker import meter
 from app.core.poison import (
     BusinessValidationError,
     MalformedPayloadError,
@@ -25,7 +25,7 @@ from app.core.poison import (
     SchemaViolationError,
     UnknownEventTypeError,
 )
-from app.core.tracing import propagator, tracer
+from app.core.tracing_worker import propagator, tracer
 from app.db.session import SessionLocal
 from app.schemas.refund import RefundCreate
 from app.schemas.transaction import TransactionCreate

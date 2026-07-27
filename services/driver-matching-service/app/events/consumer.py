@@ -12,8 +12,8 @@ from app.core import messaging, schema_validator
 from app.core.config import settings
 from app.core.exceptions import ConflictError
 from app.core.logging import request_id_var
-from app.core.metrics import meter
-from app.core.tracing import propagator, tracer
+from app.core.metrics_worker import meter
+from app.core.tracing_worker import propagator, tracer
 from app.db.session import SessionLocal
 from app.schemas.assignment import AssignmentCreate
 from app.services import assignment_service

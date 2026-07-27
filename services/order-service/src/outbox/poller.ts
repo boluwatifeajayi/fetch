@@ -3,8 +3,8 @@ import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentele
 import { logger } from '../config/logger.js';
 import { OutboxRepository } from '../repositories/outbox.repository.js';
 import { validateEvent, SchemaContractViolationError } from '../events/schema-validator.js';
-import { tracer } from '../config/tracing-outbox.js';
-import { meter } from '../config/metrics-outbox.js';
+import { tracer } from '../config/tracing-worker.js';
+import { meter } from '../config/metrics-worker.js';
 import { config } from '../config/index.js';
 
 const RABBITMQ_URL = config.rabbitmqUrl;
@@ -50,6 +50,21 @@ meter.createObservableGauge('outbox_backlog', {
 });
 
 let channel: Channel | null = null;
+// Set at the end of every pollOnce() call (success or failure — this
+// just proves the loop itself is still ticking, not that publishing is
+// succeeding), read by the worker's /health/ready to distinguish "the
+// process is alive but its poll loop has silently died" from "actually
+// healthy". A stuck loop with no crash is exactly the kind of failure a
+// simple RabbitMQ-connected check alone would miss.
+let lastPollAt: number | null = null;
+
+export function isOutboxRabbitMQConnected(): boolean {
+  return channel !== null;
+}
+
+export function isOutboxLoopRunning(): boolean {
+  return lastPollAt !== null && Date.now() - lastPollAt < POLL_INTERVAL_MS * 5;
+}
 
 async function setupChannel(model: RecoveringChannelModel): Promise<void> {
   const ch = await model.createChannel();
@@ -66,6 +81,7 @@ async function setupChannel(model: RecoveringChannelModel): Promise<void> {
 // special "is the broker back yet" logic — just "did this row get
 // published successfully or not", asked every second.
 async function pollOnce(): Promise<void> {
+  lastPollAt = Date.now();
   if (!channel) {
     return;
   }

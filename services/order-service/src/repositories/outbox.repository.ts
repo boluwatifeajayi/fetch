@@ -5,9 +5,10 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { config } from "../config/index.js";
 
 // See order.repository.ts for why this reads config.databaseUrl, not
-// process.env.DATABASE_URL directly.
+// process.env.DATABASE_URL directly. Exported so worker-health.service.ts
+// can reuse this exact pool for its readiness ping.
 const adapter = new PrismaPg({ connectionString: config.databaseUrl });
-const prisma = new PrismaClient({ adapter });
+export const prisma = new PrismaClient({ adapter });
 
 export interface OutboxEventInput {
   eventId: string;
