@@ -1,7 +1,9 @@
 import amqp, { Channel, RecoveringChannelModel } from 'amqplib';
+import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { logger } from '../config/logger.js';
 import { OutboxRepository } from '../repositories/outbox.repository.js';
 import { validateEvent, SchemaContractViolationError } from '../events/schema-validator.js';
+import { tracer } from '../config/tracing-outbox.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Same exchange every saga participant publishes to and consumes from —
@@ -36,44 +38,77 @@ async function pollOnce(): Promise<void> {
     return;
   }
 
+  // Narrowed once here: `channel` is a mutable module-level variable, so
+  // TypeScript can't carry the `if (!channel) return` guard's narrowing
+  // through the async closure below on its own.
+  const activeChannel = channel;
+
   const rows = await outboxRepository.findUnpublished(BATCH_SIZE);
   for (const row of rows) {
-    try {
-      // Defense-in-depth: this row was already validated at construction
-      // time (see order.service.ts), but revalidating right at the
-      // publish boundary catches anything that slipped past that —
-      // corruption, a future code path that writes to outbox_events
-      // without going through the validated one, etc. A real contract
-      // violation here (vs. a RabbitMQ blip) is a bug, not something a
-      // retry will ever fix, so it's logged at error level below rather
-      // than the routine warn used for connectivity failures.
-      const payload = row.payload as Record<string, unknown>;
-      validateEvent(row.routingKey, payload.schemaVersion as number, payload);
+    // The original HTTP request's span (order.service.ts) is long gone
+    // by now — possibly seconds and always a different process — so
+    // there's nothing "active" to build on. row.traceContext is what it
+    // left behind specifically so this moment can pick the trace back
+    // up: extract it into a parent context, then this span becomes a
+    // child of that original request, and the AMQP headers we inject
+    // into below carry *this* span's context onward to the consumer.
+    const traceContextCarrier = (row.traceContext as Record<string, string> | null) ?? {};
+    const parentContext = propagation.extract(context.active(), traceContextCarrier);
+    const span = tracer.startSpan(
+      `outbox publish ${row.routingKey}`,
+      {
+        kind: SpanKind.PRODUCER,
+        attributes: { 'messaging.system': 'rabbitmq', 'messaging.destination': row.routingKey, 'event.id': row.eventId },
+      },
+      parentContext
+    );
 
-      channel.publish(EXCHANGE, row.routingKey, Buffer.from(JSON.stringify(row.payload)), {
-        contentType: 'application/json',
-        persistent: true,
-        headers: { 'x-request-id': row.requestId },
-      });
-      await outboxRepository.markPublished(row.id);
-      logger.info(
-        { outboxId: row.id, eventId: row.eventId, routingKey: row.routingKey },
-        'outbox event published'
-      );
-    } catch (err) {
-      await outboxRepository.recordFailedAttempt(row.id, (err as Error).message);
-      if (err instanceof SchemaContractViolationError) {
-        logger.error(
-          { outboxId: row.id, eventId: row.eventId, err: err.message },
-          'outbox row failed schema contract validation — will keep retrying, but this will not fix itself'
+    await context.with(trace.setSpan(parentContext, span), async () => {
+      try {
+        // Defense-in-depth: this row was already validated at
+        // construction time (see order.service.ts), but revalidating
+        // right at the publish boundary catches anything that slipped
+        // past that — corruption, a future code path that writes to
+        // outbox_events without going through the validated one, etc.
+        // A real contract violation here (vs. a RabbitMQ blip) is a
+        // bug, not something a retry will ever fix, so it's logged at
+        // error level below rather than the routine warn used for
+        // connectivity failures.
+        const payload = row.payload as Record<string, unknown>;
+        validateEvent(row.routingKey, payload.schemaVersion as number, payload);
+
+        const headers: Record<string, string> = { 'x-request-id': row.requestId };
+        propagation.inject(trace.setSpan(context.active(), span), headers);
+
+        activeChannel.publish(EXCHANGE, row.routingKey, Buffer.from(JSON.stringify(row.payload)), {
+          contentType: 'application/json',
+          persistent: true,
+          headers,
+        });
+        await outboxRepository.markPublished(row.id);
+        logger.info(
+          { outboxId: row.id, eventId: row.eventId, routingKey: row.routingKey },
+          'outbox event published'
         );
-      } else {
-        logger.warn(
-          { outboxId: row.id, eventId: row.eventId, err: (err as Error).message },
-          'outbox publish attempt failed, will retry next poll cycle'
-        );
+      } catch (err) {
+        span.recordException(err as Error);
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        await outboxRepository.recordFailedAttempt(row.id, (err as Error).message);
+        if (err instanceof SchemaContractViolationError) {
+          logger.error(
+            { outboxId: row.id, eventId: row.eventId, err: err.message },
+            'outbox row failed schema contract validation — will keep retrying, but this will not fix itself'
+          );
+        } else {
+          logger.warn(
+            { outboxId: row.id, eventId: row.eventId, err: (err as Error).message },
+            'outbox publish attempt failed, will retry next poll cycle'
+          );
+        }
+      } finally {
+        span.end();
       }
-    }
+    });
   }
 }
 

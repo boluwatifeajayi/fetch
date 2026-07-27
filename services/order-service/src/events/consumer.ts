@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import amqp, { Channel, ConsumeMessage, RecoveringChannelModel } from 'amqplib';
 import type { Prisma } from '@prisma/client';
+import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { logger } from '../config/logger.js';
 import { EXCHANGE } from './publisher.js';
 import { publishOrderConfirmed, publishOrderCancelled } from './publisher.js';
 import * as orderService from '../services/order.service.js';
 import { InboxRepository } from '../repositories/inbox.repository.js';
 import { validateEvent } from './schema-validator.js';
+import { tracer } from '../config/tracing.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 const QUEUE = 'order-service.saga-events';
@@ -49,51 +51,69 @@ async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<voi
   // deduplication for that one message.
   const eventId = event.eventId || randomUUID();
 
-  try {
-    const outcome = await inboxRepository.claim(eventId, routingKey, event as unknown as Prisma.InputJsonValue);
-    if (outcome === 'duplicate') {
-      log.info({ orderId: event.orderId, routingKey, eventId }, 'event already processed, skipping (idempotent)');
+  // The publisher's span (see publisher.ts / poller.ts) is what put a
+  // traceparent on this message's headers — extracting it here and
+  // starting this span as its child is what keeps this one continuous
+  // trace across the async gap RabbitMQ sits in, rather than starting a
+  // brand new disconnected trace for every consumed message.
+  const parentContext = propagation.extract(context.active(), msg.properties.headers ?? {});
+  const span = tracer.startSpan(
+    `process ${routingKey}`,
+    { kind: SpanKind.CONSUMER, attributes: { 'messaging.system': 'rabbitmq', 'messaging.destination': routingKey, 'event.id': eventId } },
+    parentContext
+  );
+
+  await context.with(trace.setSpan(parentContext, span), async () => {
+    try {
+      const outcome = await inboxRepository.claim(eventId, routingKey, event as unknown as Prisma.InputJsonValue);
+      if (outcome === 'duplicate') {
+        log.info({ orderId: event.orderId, routingKey, eventId }, 'event already processed, skipping (idempotent)');
+        channel.ack(msg);
+        return;
+      }
+
+      // Defense-in-depth: validates against the shared JSON Schema
+      // contract, independent of whatever this handler goes on to assume
+      // about the event's shape — in case another producer bypasses its
+      // own validation or an older service is still running. Deliberately
+      // after inboxRepository.claim() above, not before: a contract
+      // violation still needs to leave an inbox row behind (see
+      // inboxRepository.fail() in the catch block below), the same lesson
+      // learned validating order.created's schema version in payment-service.
+      const schemaVersion = ((event as Record<string, unknown>).schemaVersion as number | undefined) ?? 1;
+      validateEvent(routingKey, schemaVersion, event);
+
+      if (routingKey === 'driver.assigned') {
+        log.info({ orderId: event.orderId }, 'driver assigned — confirming order');
+        const order = await orderService.updateOrderStatus(event.orderId, 'CONFIRMED');
+        publishOrderConfirmed({ orderId: order.id, userId: order.userId, requestId });
+      } else if (routingKey === 'payment.refunded') {
+        log.info({ orderId: event.orderId }, 'payment refunded — cancelling order');
+        const order = await orderService.updateOrderStatus(event.orderId, 'CANCELLED');
+        publishOrderCancelled({
+          orderId: order.id,
+          userId: order.userId,
+          requestId,
+          reason: event.reason || 'driver assignment failed, payment refunded',
+        });
+      } else {
+        log.warn({ routingKey }, 'unhandled saga event routing key');
+      }
+      await inboxRepository.complete(eventId);
       channel.ack(msg);
-      return;
+    } catch (err) {
+      span.recordException(err as Error);
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      log.error(
+        { orderId: event.orderId, routingKey, eventId, err: (err as Error).message },
+        'failed to process saga event'
+      );
+      await inboxRepository.fail(eventId, (err as Error).message);
+      channel.nack(msg, false, false);
+    } finally {
+      span.end();
     }
-
-    // Defense-in-depth: validates against the shared JSON Schema
-    // contract, independent of whatever this handler goes on to assume
-    // about the event's shape — in case another producer bypasses its
-    // own validation or an older service is still running. Deliberately
-    // after inboxRepository.claim() above, not before: a contract
-    // violation still needs to leave an inbox row behind (see
-    // inboxRepository.fail() in the catch block below), the same lesson
-    // learned validating order.created's schema version in payment-service.
-    const schemaVersion = ((event as Record<string, unknown>).schemaVersion as number | undefined) ?? 1;
-    validateEvent(routingKey, schemaVersion, event);
-
-    if (routingKey === 'driver.assigned') {
-      log.info({ orderId: event.orderId }, 'driver assigned — confirming order');
-      const order = await orderService.updateOrderStatus(event.orderId, 'CONFIRMED');
-      publishOrderConfirmed({ orderId: order.id, userId: order.userId, requestId });
-    } else if (routingKey === 'payment.refunded') {
-      log.info({ orderId: event.orderId }, 'payment refunded — cancelling order');
-      const order = await orderService.updateOrderStatus(event.orderId, 'CANCELLED');
-      publishOrderCancelled({
-        orderId: order.id,
-        userId: order.userId,
-        requestId,
-        reason: event.reason || 'driver assignment failed, payment refunded',
-      });
-    } else {
-      log.warn({ routingKey }, 'unhandled saga event routing key');
-    }
-    await inboxRepository.complete(eventId);
-    channel.ack(msg);
-  } catch (err) {
-    log.error(
-      { orderId: event.orderId, routingKey, eventId, err: (err as Error).message },
-      'failed to process saga event'
-    );
-    await inboxRepository.fail(eventId, (err as Error).message);
-    channel.nack(msg, false, false);
-  }
+  });
 }
 
 export function initConsumer(): void {

@@ -4,6 +4,7 @@ import helmet from 'helmet';
 import healthRoutes from './routes/health.routes.js';
 import proxyRoutes from './routes/proxy.routes.js';
 import { requestId } from './middleware/request-id.js';
+import { tracingMiddleware } from './middleware/tracing.js';
 import { errorHandler } from './middleware/error-handler.js';
 
 const app: Express = express();
@@ -13,6 +14,9 @@ app.use(cors());
 // Structured JSON access log, replacing morgan — every line carries the
 // same requestId every other service logs for this request.
 app.use(requestId);
+// After requestId (uses req.requestId), before the proxy routes (they
+// inject this span's context into the outgoing request).
+app.use(tracingMiddleware);
 app.use((req, res, next) => {
   const start = Date.now();
   res.on('finish', () => {

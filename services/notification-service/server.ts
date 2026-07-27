@@ -1,3 +1,7 @@
+// Must run before any other import: the global TracerProvider needs to
+// exist before app.js (and everything it imports) has any chance of
+// creating a span.
+import './src/config/tracing.js';
 import app from './src/app.js';
 import { config } from './src/config/index.js';
 import { initConsumer } from './src/events/consumer.js';

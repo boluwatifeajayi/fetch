@@ -1,13 +1,51 @@
 import logging
 import uuid
 
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, StatusCode
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
 from app.core.logging import request_id_var
+from app.core.tracing import propagator, tracer
 
 logger = logging.getLogger(__name__)
+
+
+class TracingMiddleware(BaseHTTPMiddleware):
+    """Every incoming request gets its own span automatically — see
+    payment-service's identical-in-spirit middleware for the full
+    rationale. Registered *before* RequestIdMiddleware (see main.py) so
+    it runs closer to the route handler."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        parent_context = propagator.extract(dict(request.headers))
+        span = tracer.start_span(
+            f"{request.method} {request.url.path}",
+            context=parent_context,
+            kind=SpanKind.SERVER,
+            attributes={
+                "http.method": request.method,
+                "http.route": request.url.path,
+                "request.id": request_id_var.get(""),
+            },
+        )
+        token = otel_context.attach(trace.set_span_in_context(span, parent_context))
+        try:
+            response = await call_next(request)
+            span.set_attribute("http.status_code", response.status_code)
+            if response.status_code >= 500:
+                span.set_status(StatusCode.ERROR)
+            return response
+        except Exception as exc:
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR)
+            raise
+        finally:
+            otel_context.detach(token)
+            span.end()
 
 
 class RequestIdMiddleware(BaseHTTPMiddleware):

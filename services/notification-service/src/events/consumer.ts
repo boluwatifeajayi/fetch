@@ -1,8 +1,10 @@
 import amqp, { Channel, ConsumeMessage, RecoveringChannelModel } from 'amqplib';
+import { context, propagation, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { logger } from '../config/logger.js';
 import { dispatchNotification } from '../services/notification.service.js';
 import { parseOrderCreated } from './order-created.parser.js';
 import { validateEvent } from './schema-validator.js';
+import { tracer } from '../config/tracing.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -53,76 +55,94 @@ function handleMessage(msg: ConsumeMessage, channel: Channel): void {
   const log = logger.child({ requestId });
   const routingKey = msg.fields.routingKey;
 
-  try {
-    log.info({ orderId: event.orderId, routingKey }, `received ${routingKey} event`);
+  // The publisher's span (order-service's outbox poller or publisher.ts)
+  // is what put a traceparent on this message's headers — extracting it
+  // here and starting this span as its child is what keeps this one
+  // continuous trace across the async gap RabbitMQ sits in. This is the
+  // last hop in the saga's trace: notification-service doesn't publish
+  // anything further.
+  const parentContext = propagation.extract(context.active(), msg.properties.headers ?? {});
+  const span = tracer.startSpan(
+    `process ${routingKey}`,
+    { kind: SpanKind.CONSUMER, attributes: { 'messaging.system': 'rabbitmq', 'messaging.destination': routingKey } },
+    parentContext
+  );
 
-    // Defense-in-depth: validates against the shared JSON Schema
-    // contract before this service does anything with the event, in
-    // case order-service's own pre-publish validation was bypassed or
-    // an older producer is still running. This service has no DLQ/inbox
-    // machinery (unlike payment-service) — a contract violation is
-    // caught by the same catch block below as any other processing
-    // failure and the message is dropped, not acted on.
-    const schemaVersion = (event.schemaVersion as number | undefined) ?? 1;
-    validateEvent(routingKey, schemaVersion, event);
+  context.with(trace.setSpan(parentContext, span), () => {
+    try {
+      log.info({ orderId: event.orderId, routingKey }, `received ${routingKey} event`);
 
-    if (routingKey === 'order.created') {
-      // order.created is versioned (see order-created.parser.ts) —
-      // order.confirmed/order.cancelled below carry no amount, so they
-      // never needed a version-aware parser in the first place.
-      const parsed = parseOrderCreated(event);
-      if (parsed.schemaVersion === 1) {
-        log.warn(
-          { orderId: parsed.orderId },
-          'order.created v1 received — deprecated, producer should migrate to v2'
+      // Defense-in-depth: validates against the shared JSON Schema
+      // contract before this service does anything with the event, in
+      // case order-service's own pre-publish validation was bypassed or
+      // an older producer is still running. This service has no DLQ/inbox
+      // machinery (unlike payment-service) — a contract violation is
+      // caught by the same catch block below as any other processing
+      // failure and the message is dropped, not acted on.
+      const schemaVersion = (event.schemaVersion as number | undefined) ?? 1;
+      validateEvent(routingKey, schemaVersion, event);
+
+      if (routingKey === 'order.created') {
+        // order.created is versioned (see order-created.parser.ts) —
+        // order.confirmed/order.cancelled below carry no amount, so they
+        // never needed a version-aware parser in the first place.
+        const parsed = parseOrderCreated(event);
+        if (parsed.schemaVersion === 1) {
+          log.warn(
+            { orderId: parsed.orderId },
+            'order.created v1 received — deprecated, producer should migrate to v2'
+          );
+        }
+        log.info(
+          { orderId: parsed.orderId, schemaVersion: parsed.schemaVersion, currency: parsed.currency },
+          'order.created schema version'
         );
-      }
-      log.info(
-        { orderId: parsed.orderId, schemaVersion: parsed.schemaVersion, currency: parsed.currency },
-        'order.created schema version'
-      );
-      dispatchNotification(
-        {
-          userId: parsed.userId,
-          type: 'ORDER_PLACED',
-          channel: 'email',
-          payload: {
-            orderId: parsed.orderId,
-            restaurantId: parsed.restaurantId,
-            totalAmount: parsed.amount,
-            currency: parsed.currency,
+        dispatchNotification(
+          {
+            userId: parsed.userId,
+            type: 'ORDER_PLACED',
+            channel: 'email',
+            payload: {
+              orderId: parsed.orderId,
+              restaurantId: parsed.restaurantId,
+              totalAmount: parsed.amount,
+              currency: parsed.currency,
+            },
           },
-        },
-        log
-      );
-    } else if (routingKey === 'order.confirmed') {
-      dispatchNotification(
-        {
-          userId: event.userId,
-          type: 'ORDER_CONFIRMED',
-          channel: 'email',
-          payload: { orderId: event.orderId },
-        },
-        log
-      );
-    } else if (routingKey === 'order.cancelled') {
-      dispatchNotification(
-        {
-          userId: event.userId,
-          type: 'ORDER_CANCELLED',
-          channel: 'email',
-          payload: { orderId: event.orderId, reason: event.reason },
-        },
-        log
-      );
-    } else {
-      log.warn({ routingKey }, 'unhandled order event routing key');
+          log
+        );
+      } else if (routingKey === 'order.confirmed') {
+        dispatchNotification(
+          {
+            userId: event.userId,
+            type: 'ORDER_CONFIRMED',
+            channel: 'email',
+            payload: { orderId: event.orderId },
+          },
+          log
+        );
+      } else if (routingKey === 'order.cancelled') {
+        dispatchNotification(
+          {
+            userId: event.userId,
+            type: 'ORDER_CANCELLED',
+            channel: 'email',
+            payload: { orderId: event.orderId, reason: event.reason },
+          },
+          log
+        );
+      } else {
+        log.warn({ routingKey }, 'unhandled order event routing key');
+      }
+      channel.ack(msg);
+    } catch (err) {
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      log.error({ orderId: event.orderId, routingKey, err: (err as Error).message }, 'failed to process order event');
+      channel.nack(msg, false, false);
+    } finally {
+      span.end();
     }
-    channel.ack(msg);
-  } catch (err) {
-    log.error({ orderId: event.orderId, routingKey, err: (err as Error).message }, 'failed to process order event');
-    channel.nack(msg, false, false);
-  }
+  });
 }
 
 export function initConsumer(): void {

@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     # payment.succeeded/failed/refunded.
     rabbitmq_url: str = "amqp://localhost:5672"
 
+    # Where spans are sent (OTLP/HTTP) — the Collector, not Jaeger directly.
+    otel_exporter_otlp_endpoint: str = "http://localhost:4318/v1/traces"
+
     class Config:
         env_file = ".env"
         extra = "ignore"

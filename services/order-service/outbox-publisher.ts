@@ -8,6 +8,9 @@
 // driver adapter), earlier in the import graph than dotenv.config()
 // would otherwise run.
 import 'dotenv/config';
+// Must run before any code that might create a span — a separate
+// TracerProvider from server.ts's, since this is a separate process.
+import './src/config/tracing-outbox.js';
 import { startOutboxPublisher } from './src/outbox/poller.js';
 import { logger } from './src/config/logger.js';
 

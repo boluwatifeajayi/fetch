@@ -87,6 +87,19 @@ model OutboxEvent {
 
   requestId   String
 
+  // The W3C traceparent (and tracestate, if any) captured at the moment
+  // this row was written — NOT part of `payload` deliberately, since
+  // payload is published to RabbitMQ byte-for-byte and validated against
+  // this event's JSON Schema contract (additionalProperties: false —
+  // see /shared/events); trace context is transport metadata, same
+  // category as the x-request-id AMQP header, not business payload. The
+  // HTTP request that created this row is long finished by the time the
+  // outbox-publisher process actually publishes it, so there's no live
+  // span left to inject from at that point — this is what lets
+  // poller.ts reconstruct "which trace did this event belong to" across
+  // that process/time gap.
+  traceContext Json?
+
   createdAt   DateTime  @default(now())
   publishedAt DateTime?
 

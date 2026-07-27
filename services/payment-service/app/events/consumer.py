@@ -7,6 +7,10 @@ from datetime import datetime, timezone
 import aio_pika
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, StatusCode
+
 from app.core import inbox, messaging, poison_metrics, schema_validator
 from app.core.config import settings
 from app.core.event_versioning import NormalizedOrderCreated, parse_order_created
@@ -20,6 +24,7 @@ from app.core.poison import (
     SchemaViolationError,
     UnknownEventTypeError,
 )
+from app.core.tracing import propagator, tracer
 from app.db.session import SessionLocal
 from app.schemas.refund import RefundCreate
 from app.schemas.transaction import TransactionCreate
@@ -122,54 +127,60 @@ def _charge_transactionally(
     that guarantee.
     """
     db = SessionLocal()
-    try:
-        outcome = inbox.claim(db, event_id, routing_key, event)
-        if outcome is inbox.ClaimOutcome.DUPLICATE:
-            return "duplicate", None, None
-
-        _validate_contract(event, routing_key)
-        parsed = parse_order_created(event)
-
-        if parsed.amount <= 0:
-            # Structurally fine, semantically not: a real business rule,
-            # not a shape problem. This is what actually exercises
-            # BusinessValidationFailure — everything else in this
-            # handler is a shape/type concern, already resolved by the
-            # parser.
-            raise BusinessValidationError(f"transaction amount must be positive, got {parsed.amount}")
-
-        data = TransactionCreate(order_id=parsed.order_id, amount=parsed.amount, currency=parsed.currency)
-
+    with tracer.start_as_current_span(
+        "db.transaction.create", attributes={"db.system": "postgresql", "db.operation": "INSERT"}
+    ) as span:
         try:
-            transaction = payment_service.stage_transaction(db, data)
-        except ConflictError:
-            # transactions.order_id's unique constraint independently
-            # guarantees this even if the inbox row were ever lost — but
-            # under normal operation the inbox claim above already caught
-            # it. Belt-and-suspenders, not the primary mechanism.
+            outcome = inbox.claim(db, event_id, routing_key, event)
+            if outcome is inbox.ClaimOutcome.DUPLICATE:
+                return "duplicate", None, None
+
+            _validate_contract(event, routing_key)
+            parsed = parse_order_created(event)
+
+            if parsed.amount <= 0:
+                # Structurally fine, semantically not: a real business rule,
+                # not a shape problem. This is what actually exercises
+                # BusinessValidationFailure — everything else in this
+                # handler is a shape/type concern, already resolved by the
+                # parser.
+                raise BusinessValidationError(f"transaction amount must be positive, got {parsed.amount}")
+
+            span.set_attribute("order.id", parsed.order_id)
+            data = TransactionCreate(order_id=parsed.order_id, amount=parsed.amount, currency=parsed.currency)
+
+            try:
+                transaction = payment_service.stage_transaction(db, data)
+            except ConflictError:
+                # transactions.order_id's unique constraint independently
+                # guarantees this even if the inbox row were ever lost — but
+                # under normal operation the inbox claim above already caught
+                # it. Belt-and-suspenders, not the primary mechanism.
+                inbox.complete(db, event_id)
+                db.commit()
+                return "duplicate", None, None
+
             inbox.complete(db, event_id)
             db.commit()
+            db.refresh(transaction)
+            return "charged", transaction, parsed
+        except IntegrityError:
+            # Lost a race with another delivery of the same event — someone
+            # else's transaction already inserted this event_id and committed
+            # first. Same outcome as "duplicate", just discovered at commit
+            # time instead of the check above.
+            db.rollback()
             return "duplicate", None, None
-
-        inbox.complete(db, event_id)
-        db.commit()
-        db.refresh(transaction)
-        return "charged", transaction, parsed
-    except IntegrityError:
-        # Lost a race with another delivery of the same event — someone
-        # else's transaction already inserted this event_id and committed
-        # first. Same outcome as "duplicate", just discovered at commit
-        # time instead of the check above.
-        db.rollback()
-        return "duplicate", None, None
-    except PoisonMessageError:
-        db.rollback()
-        raise
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+        except PoisonMessageError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR)
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 
 async def _handle_order_created(event: dict, event_id: str, routing_key: str, request_id: str) -> None:
@@ -225,50 +236,57 @@ def _refund_transactionally(event: dict, event_id: str, routing_key: str) -> tup
     handled without the refund actually existing (or vice versa).
     """
     db = SessionLocal()
-    try:
-        outcome = inbox.claim(db, event_id, routing_key, event)
-        if outcome is inbox.ClaimOutcome.DUPLICATE:
-            return "duplicate", None
-
-        _validate_contract(event, routing_key)
-
+    with tracer.start_as_current_span(
+        "db.refund.create", attributes={"db.system": "postgresql", "db.operation": "INSERT"}
+    ) as span:
         try:
-            order_id = event["orderId"]
-        except KeyError as exc:
-            raise SchemaViolationError(f"driver.assignment_failed missing required field: {exc}") from exc
+            outcome = inbox.claim(db, event_id, routing_key, event)
+            if outcome is inbox.ClaimOutcome.DUPLICATE:
+                return "duplicate", None
 
-        try:
-            transaction = payment_service.get_transaction_for_order(db, order_id)
-        except NotFoundError:
-            # Nothing to refund — but the claim above already staged a
-            # PROCESSING row; complete it anyway so a redelivery of this
-            # exact event doesn't re-attempt the lookup forever.
+            _validate_contract(event, routing_key)
+
+            try:
+                order_id = event["orderId"]
+            except KeyError as exc:
+                raise SchemaViolationError(f"driver.assignment_failed missing required field: {exc}") from exc
+
+            span.set_attribute("order.id", order_id)
+
+            try:
+                transaction = payment_service.get_transaction_for_order(db, order_id)
+            except NotFoundError:
+                # Nothing to refund — but the claim above already staged a
+                # PROCESSING row; complete it anyway so a redelivery of this
+                # exact event doesn't re-attempt the lookup forever.
+                inbox.complete(db, event_id)
+                db.commit()
+                return "no_transaction", None
+
+            refund = payment_service.stage_refund(
+                db, transaction, RefundCreate(amount=transaction.amount, reason="driver assignment failed")
+            )
             inbox.complete(db, event_id)
             db.commit()
-            return "no_transaction", None
-
-        refund = payment_service.stage_refund(
-            db, transaction, RefundCreate(amount=transaction.amount, reason="driver assignment failed")
-        )
-        inbox.complete(db, event_id)
-        db.commit()
-        db.refresh(refund)
-        return "refunded", refund
-    except IntegrityError:
-        # Lost a race with another delivery of the same event — someone
-        # else's transaction already inserted this event_id and committed
-        # first. Same outcome as "duplicate", just discovered at commit
-        # time instead of the check above.
-        db.rollback()
-        return "duplicate", None
-    except PoisonMessageError:
-        db.rollback()
-        raise
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+            db.refresh(refund)
+            return "refunded", refund
+        except IntegrityError:
+            # Lost a race with another delivery of the same event — someone
+            # else's transaction already inserted this event_id and committed
+            # first. Same outcome as "duplicate", just discovered at commit
+            # time instead of the check above.
+            db.rollback()
+            return "duplicate", None
+        except PoisonMessageError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR)
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 
 async def _handle_driver_assignment_failed(event: dict, event_id: str, routing_key: str, request_id: str) -> None:
@@ -422,6 +440,24 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
     event_id = "unknown"
     request_id = "unknown"
     token = None
+    # The publisher's span (see messaging.py / order-service's outbox
+    # poller) is what put a traceparent on this message's headers —
+    # extracting it here and starting this span as its child is what
+    # keeps this one continuous trace across the async gap RabbitMQ sits
+    # in, rather than starting a brand new disconnected trace for every
+    # consumed message. otel_context.attach() (rather than a `with`
+    # block) is used because asyncio.to_thread — how the actual
+    # DB/business work below runs — propagates contextvars into its
+    # worker thread automatically, and this needs to already be the
+    # current context before that call happens.
+    parent_context = propagator.extract(dict(message.headers or {}))
+    span = tracer.start_span(
+        f"process {message.routing_key}",
+        context=parent_context,
+        kind=SpanKind.CONSUMER,
+        attributes={"messaging.system": "rabbitmq", "messaging.destination": message.routing_key},
+    )
+    otel_token = otel_context.attach(trace.set_span_in_context(span, parent_context))
     try:
         try:
             event = json.loads(message.body.decode())
@@ -435,6 +471,7 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
         # a fallback here means a missing eventId can never crash
         # processing, only skip deduplication for that one message).
         event_id = event.get("eventId") or str(uuid.uuid4())
+        span.set_attribute("event.id", event_id)
         token = request_id_var.set(request_id)
 
         if message.routing_key == "order.created":
@@ -448,10 +485,14 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
 
         await message.ack()
     except Exception as exc:
+        span.record_exception(exc)
+        span.set_status(StatusCode.ERROR)
         await _handle_processing_failure(message, event, event_id, request_id, exc)
     finally:
         if token is not None:
             request_id_var.reset(token)
+        otel_context.detach(otel_token)
+        span.end()
 
 
 async def _on_dlq_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
