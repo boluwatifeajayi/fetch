@@ -50,6 +50,57 @@ services:
     ports:
       - "5672:5672"   # AMQP
       - "15672:15672" # management UI (guest/guest)
+      - "15692:15692" # rabbitmq_prometheus — already enabled by default on
+                       # this image (confirmed via `rabbitmq-plugins list`),
+                       # no extra exporter container needed. Scraped
+                       # directly by Prometheus for queue depth (Dashboard
+                       # 3: Messaging) and broker-level stats (Dashboard 5).
+    volumes:
+      - ./infra/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/99-prometheus.conf:ro
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: fetch-postgres-exporter
+    restart: unless-stopped
+    environment:
+      # Connects as the admin user, not any one service's — pg_stat_database
+      # (what postgres-exporter's default queries read) is instance-wide,
+      # covering every per-service database (auth_db, order_db, ...) in one
+      # scrape, not just whichever database is in the DSN's path.
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@postgres:5432/postgres?sslmode=disable"
+    ports:
+      - "9187:9187"
+    depends_on:
+      - postgres
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    container_name: fetch-redis-exporter
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: "redis://redis:6379"
+    ports:
+      - "9121:9121"
+    depends_on:
+      - redis
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: fetch-cadvisor
+    restart: unless-stopped
+    ports:
+      - "8085:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    # Deliberately no privileged mode / extra device mounts beyond the
+    # standard read-only set above — Dashboard 5 wants basic per-container
+    # CPU/memory, not a full Kubernetes-grade infra picture (explicitly
+    # out of scope: this project is about distributed systems, not
+    # container orchestration).
 
   jaeger:
     image: jaegertracing/all-in-one:1.60
@@ -90,6 +141,26 @@ services:
       - "9090:9090" # UI + query API
     depends_on:
       - otel-collector
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: fetch-grafana
+    restart: unless-stopped
+    environment:
+      # Local learning stack, not production — matches every other piece
+      # of infra here (RabbitMQ guest/guest, open CORS, etc.). Anonymous
+      # viewer access means the dashboards are just... there, no login
+      # friction, for the same reason.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_SECURITY_ADMIN_PASSWORD: "admin"
+    ports:
+      - "3100:3000" # gateway already owns :3000
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning
+      - ./infra/grafana/dashboards:/etc/grafana/dashboards
+    depends_on:
+      - prometheus
 
   restaurant-service:
     build: ./services/restaurant-service

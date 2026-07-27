@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 // sidesteps the default-export interop entirely).
 import { Ajv } from 'ajv';
 import type { ValidateFunction } from 'ajv';
+import { metrics } from '@opentelemetry/api';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // services/order-service/src/events -> repo root is 4 levels up
@@ -38,6 +39,30 @@ const SCHEMA_DIR = path.resolve(__dirname, '../../../../shared/events');
 
 const ajv = new Ajv({ allErrors: true });
 const compiledValidators = new Map<string, ValidateFunction>();
+
+// metrics.getMeter() here, not an imported `meter` singleton from
+// config/metrics.js — this module is loaded by BOTH the main
+// server.ts process (config/metrics.js, service.name "order-service")
+// AND the separate outbox-publisher process via poller.ts
+// (config/metrics-outbox.js, service.name "order-service-outbox-
+// publisher"). Importing one specific config's pre-bound meter would
+// hardcode the wrong provider whenever this file loads inside the
+// *other* process — setGlobalMeterProvider() last-write-wins
+// process-wide, so it would silently relabel every metric that process
+// creates afterward, not just this module's own. The @opentelemetry/api
+// package's getMeter() is designed to always defer to whichever
+// provider is currently globally registered in the calling process,
+// which is what actually keeps this correct in both.
+const meter = metrics.getMeter('schema-validator');
+
+// Both fed by the one choke point every event in this service passes
+// through (validateEvent below), producer and consumer side alike.
+const contractValidationFailuresTotal = meter.createCounter('contract_validation_failures_total', {
+  description: 'Events rejected by JSON Schema contract validation',
+});
+const eventSchemaVersionTotal = meter.createCounter('event_schema_version_total', {
+  description: 'Events that passed contract validation, by routing key and schema version',
+});
 
 // Only the routing keys this service actually publishes or consumes need
 // an entry — an event type with no schema registered here is a bug to
@@ -64,10 +89,12 @@ function loadValidator(schemaFile: string): ValidateFunction {
 export function validateEvent(routingKey: string, schemaVersion: number, payload: unknown): void {
   const versions = SCHEMA_INDEX[routingKey];
   if (!versions) {
+    contractValidationFailuresTotal.add(1, { routing_key: routingKey, reason: 'unregistered_routing_key' });
     throw new SchemaContractViolationError(`no schema contract registered for routing key '${routingKey}'`);
   }
   const schemaFile = versions[schemaVersion];
   if (!schemaFile) {
+    contractValidationFailuresTotal.add(1, { routing_key: routingKey, reason: 'unregistered_version' });
     throw new SchemaContractViolationError(
       `no schema contract registered for ${routingKey} schemaVersion ${schemaVersion} ` +
         `(known versions: ${Object.keys(versions).join(', ')})`
@@ -75,9 +102,12 @@ export function validateEvent(routingKey: string, schemaVersion: number, payload
   }
   const validate = loadValidator(schemaFile);
   if (!validate(payload)) {
+    contractValidationFailuresTotal.add(1, { routing_key: routingKey, reason: 'schema_mismatch' });
     const errors = (validate.errors || [])
       .map((e) => `${e.instancePath || '(root)'} ${e.message}`)
       .join('; ');
     throw new SchemaContractViolationError(`${routingKey} v${schemaVersion} failed schema validation: ${errors}`);
   }
+
+  eventSchemaVersionTotal.add(1, { routing_key: routingKey, schema_version: String(schemaVersion) });
 }

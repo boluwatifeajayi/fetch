@@ -5,6 +5,11 @@ import { dispatchNotification } from '../services/notification.service.js';
 import { parseOrderCreated } from './order-created.parser.js';
 import { validateEvent } from './schema-validator.js';
 import { tracer } from '../config/tracing.js';
+import { meter } from '../config/metrics.js';
+
+const eventsConsumedTotal = meter.createCounter('events_consumed_total', {
+  description: 'Events received by this consumer',
+});
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 // Shared by every service in the saga (order, payment, driver-matching,
@@ -69,6 +74,7 @@ function handleMessage(msg: ConsumeMessage, channel: Channel): void {
   );
 
   context.with(trace.setSpan(parentContext, span), () => {
+    eventsConsumedTotal.add(1, { routing_key: routingKey });
     try {
       log.info({ orderId: event.orderId, routingKey }, `received ${routingKey} event`);
 

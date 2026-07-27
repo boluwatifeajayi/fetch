@@ -1,0 +1,24 @@
+# Root policy falls back to Grafana's built-in default contact point
+# (grafana-default-email, always present, unconfigured) — nothing routes
+# there in practice since the 3 routes below match every alert this repo
+# currently defines. continue: false on each so a match stops at that
+# route rather than also notifying the default.
+apiVersion: 1
+
+policies:
+  - orgId: 1
+    receiver: grafana-default-email
+    group_by: ["grafana_folder", "alertname"]
+    routes:
+      - receiver: slack-dlq
+        object_matchers:
+          - ["alertname", "=", "DLQ has messages"]
+        continue: false
+      - receiver: email-success-rate
+        object_matchers:
+          - ["alertname", "=", "Order success rate below 95%"]
+        continue: false
+      - receiver: pagerduty-outbox-backlog
+        object_matchers:
+          - ["alertname", "=", "Outbox backlog above 100"]
+        continue: false

@@ -9,10 +9,22 @@ import * as orderService from '../services/order.service.js';
 import { InboxRepository } from '../repositories/inbox.repository.js';
 import { validateEvent } from './schema-validator.js';
 import { tracer } from '../config/tracing.js';
+import { meter } from '../config/metrics.js';
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 const QUEUE = 'order-service.saga-events';
 const inboxRepository = new InboxRepository();
+
+const eventsConsumedTotal = meter.createCounter('events_consumed_total', {
+  description: 'Events received by this consumer',
+});
+// order-service also has the inbox pattern (see repositories/
+// inbox.repository.ts) but never got this counter when payment-service
+// did in the metrics phase — added now for Dashboard 3 parity, same
+// meaning: a redelivery recognized and skipped, not reprocessed.
+const inboxDuplicatesPreventedTotal = meter.createCounter('inbox_duplicates_prevented_total', {
+  description: 'Redeliveries recognized and skipped by the inbox',
+});
 
 // order-service is both a publisher (order.created) and, for the saga,
 // a consumer too: it reacts to the two events that end the saga either
@@ -64,9 +76,11 @@ async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<voi
   );
 
   await context.with(trace.setSpan(parentContext, span), async () => {
+    eventsConsumedTotal.add(1, { routing_key: routingKey });
     try {
       const outcome = await inboxRepository.claim(eventId, routingKey, event as unknown as Prisma.InputJsonValue);
       if (outcome === 'duplicate') {
+        inboxDuplicatesPreventedTotal.add(1, { routing_key: routingKey });
         log.info({ orderId: event.orderId, routingKey, eventId }, 'event already processed, skipping (idempotent)');
         channel.ack(msg);
         return;

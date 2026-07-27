@@ -1,4 +1,5 @@
 import logging
+import time
 import uuid
 
 from opentelemetry import context as otel_context
@@ -9,9 +10,42 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from app.core.logging import request_id_var
+from app.core.metrics import meter
 from app.core.tracing import propagator, tracer
 
 logger = logging.getLogger(__name__)
+
+# Same RED-metrics pattern as gateway's Node middleware.ts — see
+# payment-service's identical-in-spirit middleware for the full
+# rationale.
+_http_requests_total = meter.create_counter("http_requests_total", description="Total HTTP requests handled")
+_http_request_duration_seconds = meter.create_histogram(
+    "http_request_duration_seconds", description="HTTP request duration in seconds", unit="s"
+)
+
+
+class MetricsMiddleware(BaseHTTPMiddleware):
+    """Records http_requests_total/http_request_duration_seconds for
+    every request — a separate middleware from TracingMiddleware
+    (distinct signal, same request lifecycle), registered alongside it."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        start = time.monotonic()
+        response = await call_next(request)
+        duration_seconds = time.monotonic() - start
+        # See payment-service's identical-in-spirit middleware for why
+        # this reads the route *template* rather than the resolved URL
+        # (unbounded cardinality otherwise — verified live).
+        route_obj = request.scope.get("route")
+        route = route_obj.path if route_obj is not None else request.url.path
+        attributes = {
+            "method": request.method,
+            "route": route,
+            "status": str(response.status_code),
+        }
+        _http_requests_total.add(1, attributes)
+        _http_request_duration_seconds.record(duration_seconds, attributes)
+        return response
 
 
 class TracingMiddleware(BaseHTTPMiddleware):

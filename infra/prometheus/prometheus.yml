@@ -3,3 +3,27 @@ scrape_configs:
     scrape_interval: 5s
     static_configs:
       - targets: ["otel-collector:8889"]
+
+  # Below: broker/DB/cache/container infra, for Dashboard 5 — every
+  # service's own application metrics still come exclusively through the
+  # otel-collector job above, deliberately kept separate from infra-level
+  # scraping.
+  - job_name: rabbitmq
+    scrape_interval: 5s
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: postgres
+    scrape_interval: 10s
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: redis
+    scrape_interval: 10s
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: cadvisor
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["cadvisor:8080"]

@@ -7,6 +7,7 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, StatusCode
 
 from app.core import schema_validator
+from app.core.metrics import meter
 from app.core.tracing import propagator, tracer
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,13 @@ logger = logging.getLogger(__name__)
 # notification) — one topic exchange, routing keys namespaced by
 # aggregate (order.*, payment.*, driver.*).
 EXCHANGE_NAME = "saga-events"
+
+# Generic "how many events are actually moving through this system"
+# counter, for Dashboard 3 (Messaging) — see payment-service's identical
+# counter for the full rationale.
+events_published_total = meter.create_counter(
+    "events_published_total", description="Events successfully published to RabbitMQ"
+)
 
 # Which service produced an event, and the shape version of its payload.
 # Consumers' poison-message diagnostics (see payment-service's
@@ -86,6 +94,7 @@ async def publish_event(routing_key: str, payload: dict, request_id: str) -> Non
             headers=headers,
         )
         await _exchange.publish(message, routing_key=routing_key)
+        events_published_total.add(1, {"routing_key": routing_key})
         logger.info(f"published {routing_key} for order {payload.get('orderId')} (eventId={event_id})")
     except Exception as exc:
         span.record_exception(exc)

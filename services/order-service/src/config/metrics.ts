@@ -26,6 +26,10 @@ const OTLP_METRICS_ENDPOINT =
 // transaction spanning several async hops, not a single request/
 // response — minutes, not milliseconds, is the right scale to bucket at.
 const SAGA_DURATION_BUCKETS_SECONDS = [0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20, 30, 60];
+// Prometheus client libraries' own long-standing default HTTP latency
+// buckets — same as gateway's, reused for the same reason (Dashboard 2:
+// Service Health needs comparable per-service HTTP latency).
+const HTTP_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10];
 
 const provider = new MeterProvider({
   resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME }),
@@ -41,6 +45,13 @@ const provider = new MeterProvider({
       aggregation: {
         type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
         options: { boundaries: SAGA_DURATION_BUCKETS_SECONDS },
+      },
+    },
+    {
+      instrumentName: 'http_request_duration_seconds',
+      aggregation: {
+        type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
+        options: { boundaries: HTTP_LATENCY_BUCKETS_SECONDS },
       },
     },
   ],

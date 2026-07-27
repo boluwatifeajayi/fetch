@@ -1,0 +1,41 @@
+# Placeholder receivers for the 3 example alerts below. None of these
+# point at real infrastructure yet — the webhook URL, email address, and
+# PagerDuty integration key are all fakes. Swap in real credentials
+# (ideally via Grafana's provisioning secret-file support or env vars,
+# not committed in plaintext) before relying on these outside a demo.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: slack-dlq
+    receivers:
+      - uid: fetch-slack-dlq
+        type: slack
+        settings:
+          url: "https://hooks.slack.com/services/REPLACE/WITH/REAL_WEBHOOK"
+          recipient: "#fetch-incidents"
+          text: |
+            {{ template "default.message" . }}
+        disableResolveMessage: false
+
+  - orgId: 1
+    name: email-success-rate
+    receivers:
+      - uid: fetch-email-success-rate
+        type: email
+        settings:
+          addresses: "oncall@example.com"
+          singleEmail: true
+        disableResolveMessage: false
+
+  - orgId: 1
+    name: pagerduty-outbox-backlog
+    receivers:
+      - uid: fetch-pagerduty-outbox-backlog
+        type: pagerduty
+        settings:
+          integrationKey: "REPLACE_WITH_REAL_PAGERDUTY_INTEGRATION_KEY"
+          severity: critical
+          class: "outbox-backlog"
+          component: "order-service"
+        disableResolveMessage: false

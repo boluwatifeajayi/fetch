@@ -25,9 +25,22 @@ from pathlib import Path
 
 import jsonschema
 
+from app.core.metrics import meter
+
 # services/payment-service/app/core/schema_validator.py -> repo root is
 # 4 levels up (core -> app -> payment-service -> services -> fetch).
 SCHEMA_DIR = Path(__file__).resolve().parents[4] / "shared" / "events"
+
+# Both fed by the one choke point every event in this service passes
+# through (validate_event below), producer and consumer side alike —
+# these are what Dashboard 3 (Messaging) reads for "contract validation
+# failures" and "event version usage" instead of scraping logs.
+contract_validation_failures_total = meter.create_counter(
+    "contract_validation_failures_total", description="Events rejected by JSON Schema contract validation"
+)
+event_schema_version_total = meter.create_counter(
+    "event_schema_version_total", description="Events that passed contract validation, by routing key and schema version"
+)
 
 # Only the routing keys this service actually publishes or consumes need
 # an entry — an event type with no schema registered here is a bug to
@@ -64,9 +77,11 @@ class SchemaContractViolationError(Exception):
 def validate_event(routing_key: str, schema_version: int, payload: dict) -> None:
     versions = SCHEMA_INDEX.get(routing_key)
     if not versions:
+        contract_validation_failures_total.add(1, {"routing_key": routing_key, "reason": "unregistered_routing_key"})
         raise SchemaContractViolationError(f"no schema contract registered for routing key {routing_key!r}")
     schema_file = versions.get(schema_version)
     if not schema_file:
+        contract_validation_failures_total.add(1, {"routing_key": routing_key, "reason": "unregistered_version"})
         raise SchemaContractViolationError(
             f"no schema contract registered for {routing_key} schemaVersion {schema_version} "
             f"(known versions: {sorted(versions)})"
@@ -74,5 +89,8 @@ def validate_event(routing_key: str, schema_version: int, payload: dict) -> None
     validator = _load_validator(schema_file)
     errors = sorted(validator.iter_errors(payload), key=lambda e: list(e.path))
     if errors:
+        contract_validation_failures_total.add(1, {"routing_key": routing_key, "reason": "schema_mismatch"})
         messages = "; ".join(f"{'.'.join(str(p) for p in e.path) or '(root)'}: {e.message}" for e in errors)
         raise SchemaContractViolationError(f"{routing_key} v{schema_version} failed schema validation: {messages}")
+
+    event_schema_version_total.add(1, {"routing_key": routing_key, "schema_version": str(schema_version)})

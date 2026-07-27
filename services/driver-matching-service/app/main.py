@@ -12,7 +12,7 @@ from app.core import metrics  # noqa: F401
 from app.api import assignments, drivers, health
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
-from app.core.middleware import RequestIdMiddleware, TracingMiddleware
+from app.core.middleware import MetricsMiddleware, RequestIdMiddleware, TracingMiddleware
 from app.events.consumer import start_consumer
 
 logger = configure_logging("driver-matching-service")
@@ -42,6 +42,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(TracingMiddleware)
+app.add_middleware(MetricsMiddleware)
 # Starlette wraps middleware in reverse registration order, so the last one
 # added is outermost — RequestIdMiddleware must be added last so the
 # contextvar it sets is visible to everything inside it (CORS and

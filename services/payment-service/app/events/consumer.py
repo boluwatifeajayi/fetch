@@ -46,6 +46,13 @@ dlq_count_total = meter.create_counter("dlq_count_total", description="Messages 
 inbox_duplicates_prevented_total = meter.create_counter(
     "inbox_duplicates_prevented_total", description="Redeliveries recognized and skipped by the inbox"
 )
+# Generic "how many events are actually moving through this system"
+# counter — see messaging.py's events_published_total for the Dashboard
+# 3 rationale. Incremented once per message actually delivered to this
+# consumer, regardless of eventual outcome (duplicate, poison, success).
+events_consumed_total = meter.create_counter(
+    "events_consumed_total", description="Events received by this consumer"
+)
 
 # Dead-letter infrastructure. A message that keeps failing no longer
 # vanishes silently or gets stuck retrying the main queue forever —
@@ -478,6 +485,7 @@ async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
         attributes={"messaging.system": "rabbitmq", "messaging.destination": message.routing_key},
     )
     otel_token = otel_context.attach(trace.set_span_in_context(span, parent_context))
+    events_consumed_total.add(1, {"routing_key": message.routing_key})
     try:
         try:
             event = json.loads(message.body.decode())
