@@ -53,7 +53,7 @@ start_python() {
   echo "    $name started (pid $!, log: logs/$name.log)"
 }
 
-echo "==> [1/6] Starting Postgres, Redis, RabbitMQ, Jaeger, the OTel Collector, Prometheus, Grafana, and infra exporters"
+echo "==> [1/7] Starting Postgres, Redis, RabbitMQ, Jaeger, the OTel Collector, Prometheus, Grafana, and infra exporters"
 docker compose -f "$ROOT_DIR/docker-compose.yml" up -d \
   postgres redis rabbitmq jaeger otel-collector prometheus grafana \
   postgres-exporter redis-exporter cadvisor
@@ -125,7 +125,7 @@ for db in auth_db restaurant_db order_db driver_db payment_db; do
   fi
 done
 
-echo "==> [2/6] Starting auth-service (must be up before anything else)"
+echo "==> [2/7] Starting auth-service (must be up before anything else)"
 cd "$ROOT_DIR/services/auth-service"
 if [ ! -f keys/private.pem ] || [ ! -f keys/public.pem ]; then
   echo "    generating RS256 key pair"
@@ -141,18 +141,18 @@ pnpm exec prisma generate >>"$LOG_DIR/auth-service.log" 2>&1
 start_node "auth-service" "$ROOT_DIR/services/auth-service"
 wait_for_http "http://localhost:3001/health/live" "auth-service"
 
-echo "==> [3/6] Pushing order-service Prisma schema to order_db"
+echo "==> [3/7] Pushing order-service Prisma schema to order_db"
 cd "$ROOT_DIR/services/order-service"
 pnpm exec prisma db push >>"$LOG_DIR/order-service.log" 2>&1
 pnpm exec prisma generate >>"$LOG_DIR/order-service.log" 2>&1
 
-echo "==> [4/6] Running Alembic migrations (restaurant, driver-matching, payment)"
+echo "==> [4/7] Running Alembic migrations (restaurant, driver-matching, payment)"
 for svc in restaurant-service driver-matching-service payment-service; do
   (cd "$ROOT_DIR/services/$svc" && .venv/bin/alembic upgrade head) >>"$LOG_DIR/$svc.log" 2>&1
   echo "    $svc migrated"
 done
 
-echo "==> [5/6] Starting the rest of the backends"
+echo "==> [5/7] Starting the rest of the backends"
 # Each service below is an API/worker pair: the same codebase, a
 # different entry point/module, running as genuinely separate processes
 # (see the README's "Workers / Process Separation" section) — the API
@@ -180,12 +180,21 @@ wait_for_http "http://localhost:3015/health/live" "payment-worker"
 wait_for_http "http://localhost:3006/health/live" "notification-api"
 wait_for_http "http://localhost:3016/health/live" "notification-worker"
 
-echo "==> [6/6] Starting gateway"
+echo "==> [6/7] Starting gateway"
 start_node "gateway" "$ROOT_DIR/gateway"
 wait_for_http "http://localhost:3000/health/live" "gateway"
 
+echo "==> [7/7] Starting frontend"
+if [ ! -f "$ROOT_DIR/frontend/.env" ]; then
+  cp "$ROOT_DIR/frontend/.env.example" "$ROOT_DIR/frontend/.env"
+fi
+start_node "frontend" "$ROOT_DIR/frontend"
+wait_for_http "http://localhost:5173/" "frontend"
+
 echo
-echo "All services are up. Gateway: http://localhost:3000"
+echo "All services are up."
+echo "Frontend: http://localhost:5173"
+echo "Gateway:  http://localhost:3000"
 echo "Logs: $LOG_DIR/<service>.log"
 echo "Press Ctrl+C to stop everything."
 wait
