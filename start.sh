@@ -53,8 +53,8 @@ start_python() {
   echo "    $name started (pid $!, log: logs/$name.log)"
 }
 
-echo "==> [1/6] Starting Postgres, Redis, RabbitMQ, Jaeger, and the OTel Collector"
-docker compose -f "$ROOT_DIR/docker-compose.yml" up -d postgres redis rabbitmq jaeger otel-collector
+echo "==> [1/6] Starting Postgres, Redis, RabbitMQ, Jaeger, the OTel Collector, and Prometheus"
+docker compose -f "$ROOT_DIR/docker-compose.yml" up -d postgres redis rabbitmq jaeger otel-collector prometheus
 for ((i = 1; i <= 30; i++)); do
   if docker exec fetch-postgres pg_isready -U postgres >/dev/null 2>&1; then
     break
@@ -93,6 +93,9 @@ echo "    RabbitMQ is up (management UI: http://localhost:15672, guest/guest)"
 
 wait_for_http "http://localhost:13133/" "otel-collector" 30
 echo "    Jaeger UI: http://localhost:16686"
+
+wait_for_http "http://localhost:9090/-/ready" "prometheus" 30
+echo "    Prometheus UI: http://localhost:9090"
 
 echo "==> Verifying per-service databases exist"
 # On a fresh volume, the official postgres image restarts itself once

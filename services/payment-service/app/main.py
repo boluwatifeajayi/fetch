@@ -5,9 +5,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-# Must be imported before anything that might create a span — the global
-# TracerProvider needs to exist first.
+# Must be imported before anything that might create a span/metric — the
+# global TracerProvider/MeterProvider need to exist first.
 from app.core import tracing  # noqa: F401
+from app.core import metrics  # noqa: F401
 from app.api import diagnostics, health, payments
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging

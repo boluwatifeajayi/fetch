@@ -76,8 +76,20 @@ services:
       - "4317:4317"   # OTLP gRPC — what every service's exporter sends to
       - "4318:4318"   # OTLP HTTP
       - "13133:13133" # health check extension, polled by start.sh
+      - "8889:8889"   # Prometheus scrape endpoint (also useful for curling directly)
     depends_on:
       - jaeger
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: fetch-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090" # UI + query API
+    depends_on:
+      - otel-collector
 
   restaurant-service:
     build: ./services/restaurant-service

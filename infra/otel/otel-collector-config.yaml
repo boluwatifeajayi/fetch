@@ -21,6 +21,14 @@ exporters:
     endpoint: jaeger:4317
     tls:
       insecure: true
+  # Pull-based, unlike the trace pipeline's push-to-Jaeger: this just
+  # serves an in-memory /metrics page in Prometheus's text format: no
+  # port exposed to the host directly (Prometheus scrapes it over the
+  # docker network as otel-collector:8889 — see infra/prometheus/
+  # prometheus.yml), same "services never talk to the backend directly,
+  # only through the Collector" shape as the trace pipeline.
+  prometheus:
+    endpoint: 0.0.0.0:8889
 
 # Gives start.sh a plain HTTP endpoint to poll instead of guessing how
 # long OTLP startup takes — same "wait_for_http" pattern already used for
@@ -36,3 +44,7 @@ service:
       receivers: [otlp]
       processors: [batch]
       exporters: [otlp]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]

@@ -24,6 +24,12 @@ export class OutboxRepository {
     });
   }
 
+  /** The outbox_backlog gauge's data source (see metrics-outbox.ts) —
+   * how many rows are currently waiting to be published. */
+  async countUnpublished(): Promise<number> {
+    return prisma.outboxEvent.count({ where: { publishedAt: null } });
+  }
+
   async markPublished(id: string) {
     return prisma.outboxEvent.update({
       where: { id },

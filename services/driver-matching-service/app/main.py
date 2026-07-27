@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 # Must be imported before anything that might create a span — the global
 # TracerProvider needs to exist first.
 from app.core import tracing  # noqa: F401
+from app.core import metrics  # noqa: F401
 from app.api import assignments, drivers, health
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
