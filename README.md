@@ -56,6 +56,7 @@ Four of these are actually two processes each — an **API** (HTTP only) and a *
 | `driver-matching-service` | Python / FastAPI | `3004` | `3014` | `driver_db` | worker consumes `payment.succeeded`, publishes `driver.*` |
 | `payment-service` | Python / FastAPI | `3005` | `3015` | `payment_db` | worker consumes `order.created`, `driver.assignment_failed`, publishes `payment.*` |
 | `notification-service` | Node.js / Express / TS | `3006` | `3016` | — | worker consumes `order.created`, `order.confirmed`, `order.cancelled` |
+| `frontend` | React / TS / Vite | `5173` | — | — | — |
 
 ### Infrastructure
 
@@ -556,6 +557,22 @@ Every process's own shutdown sequence is bounded by a force-exit safety timeout 
 
 ---
 
+## Frontend
+
+Every prior phase was verifiable with `curl` and log lines — useful for proving correctness, useless for actually *seeing* the system work. `frontend/` is a small React/TypeScript/Vite single-page app that gives the whole saga a face: browse restaurants, add items to a cart, place a real order, then watch it move through the exact saga this README describes — payment, driver assignment, delivery — as it actually happens, not a mockup of it.
+
+**Stack**: React 19 + TypeScript, Vite, React Router, TanStack Query (polling, caching, retry), Axios, Tailwind CSS v4. No state-management library beyond two small `Context`s (`AuthContext` for the JWT/user, `CartContext` for the in-progress cart) — there's no server state complex enough here to need one, and TanStack Query already owns the actual API data.
+
+**Talks only to the gateway** (`http://localhost:3000` by default, `VITE_API_BASE_URL`) — never a service directly. The gateway is a pure reverse proxy (see [Service Architecture](#service-architecture)), so the frontend's API client (`src/lib/api.ts`) is a thin typed wrapper: signup/login against `/auth`, browsing against `/restaurants`, order placement and polling against `/orders`, and two read-only polls — `/payments/:orderId` and `/assignments/:orderId` — for the two saga-internal services that have no auth of their own and happily answer "has this order been paid/assigned yet" to anyone who asks.
+
+**Pages**: restaurant list → restaurant menu (add to cart) → cart → checkout (`POST /orders`) → order detail. Login/signup are separate routes; `/orders` and `/orders/:id` are behind a `ProtectedRoute` that redirects to `/login` (round-tripping back via router state) if there's no token in `localStorage`.
+
+**The order detail page is the actual point of this phase**: a live pipeline — Order placed → Payment → Driver assigned → Preparing → Out for delivery — built from three independently-polled queries (`GET /orders/:id`, `GET /payments/:orderId`, `GET /assignments/:orderId`) that TanStack Query refetches every 2 seconds until the order reaches a terminal status (`DELIVERED`/`CANCELLED`), then stops. A 404 from the payment/assignment endpoints isn't treated as an error — it means "the saga consumer hasn't gotten to this order yet," which the pipeline renders as a pending/active step rather than a failure. If driver-matching-service ever can't find an available driver, the real compensating-refund path (`payment.refunded` → order `CANCELLED`) renders as a distinct cancelled state with an explanation, not a generic error banner. Since nothing in this project has a restaurant/driver-facing app yet to advance an order past `CONFIRMED`, the page also exposes a manual "mark as preparing / out for delivery / delivered" button wired straight to `PATCH /orders/:id/status` — the same endpoint order-service already exposes with (deliberately, per its own `TODO(phase 2)`) no role restriction yet — so the full lifecycle is something you can actually click through end to end.
+
+**Verified live**, the whole flow against the real running stack, not a mock: signed up a new user through `/auth/signup`, confirmed the response matches the frontend's `AuthResponse` type field-for-field; placed a real order through `/orders` and confirmed the `Order`/`OrderItem` shapes (`nameSnapshot`/`priceSnapshot`, not renamed) match exactly; polled a real order through to both terminal outcomes — one cancelled (no driver available, payment refunded, exactly as the pipeline's cancelled-state copy describes) and one confirmed with a real driver assignment — then drove the second one through `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED` via the manual-advance buttons' underlying endpoint. Every response shape the frontend's TypeScript types assume was checked against a live response body, not just against the OpenAPI-adjacent schemas in each service's source.
+
+---
+
 ## Getting Started
 
 ### Prerequisites
@@ -571,9 +588,9 @@ From the repo root:
 ./start.sh
 ```
 
-This does the whole sequence for you: starts Postgres/Redis/RabbitMQ/Jaeger/the OTel Collector/Prometheus via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every service (auth-service first, since everything else fetches its public key at boot) with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
+This does the whole sequence for you: starts Postgres/Redis/RabbitMQ/Jaeger/the OTel Collector/Prometheus via Docker Compose and waits for each to be ready, verifies all 5 per-service databases exist, generates auth-service's RS256 keypair if missing, pushes/generates the Prisma clients, runs Alembic migrations for the Python services, then starts every backend service (auth-service first, since everything else fetches its public key at boot) followed by the gateway and finally the frontend, with logs going to `logs/<service>.log`. `Ctrl+C` stops everything cleanly.
 
-Gateway ends up at `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`; Prometheus at `http://localhost:9090`; Grafana at `http://localhost:3100` (anonymous viewer access — no login needed, `admin`/`admin` for the admin account).
+Frontend ends up at `http://localhost:5173` — start there. Gateway is `http://localhost:3000`; RabbitMQ's management UI at `http://localhost:15672` (`guest`/`guest`); Jaeger's trace UI at `http://localhost:16686`; Prometheus at `http://localhost:9090`; Grafana at `http://localhost:3100` (anonymous viewer access — no login needed, `admin`/`admin` for the admin account).
 
 ### Running a single service manually
 
@@ -594,6 +611,14 @@ pip install -r requirements.txt
 cp .env.example .env
 uvicorn app.main:app --reload --port 3004          # API
 uvicorn app.worker_main:app --reload --port 3014   # worker — driver-matching-service/payment-service only (restaurant-service has none); ports shown are driver-matching-service's, see the Services table for each service's actual API/worker port pair
+```
+
+**Frontend**:
+```bash
+cd frontend
+pnpm install
+cp .env.example .env
+pnpm run dev   # http://localhost:5173, expects the gateway at http://localhost:3000
 ```
 
 ### Infrastructure only
@@ -628,6 +653,7 @@ fetch/
 │   ├── payment-service/         # Python/FastAPI — API :3005, worker :3015 (saga consumer+publisher)
 │   └── notification-service/    # Node/TS — API :3006, worker :3016 (saga consumer)
 ├── gateway/                     # API Gateway — :3000
+├── frontend/                    # React/TS/Vite SPA — :5173, talks only to the gateway
 ├── shared/
 │   └── events/                  # JSON Schema message contracts — single source of truth
 │                                 # for every event's shape, validated by both Node (ajv)
