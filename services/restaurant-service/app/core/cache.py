@@ -24,6 +24,13 @@ def _get_client() -> redis.Redis:
     return _client
 
 
+def ping_redis() -> None:
+    """Raises on failure — see health.py. Deliberately separate from the
+    fail-open helpers below: readiness needs to know the real state, not
+    a swallowed None."""
+    _get_client().ping()
+
+
 # The cache is an optimization, not a dependency: every function here fails
 # open (returns None / silently no-ops) instead of raising, so a Redis
 # outage just means every request falls back to Postgres — it never takes

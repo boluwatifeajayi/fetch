@@ -13,7 +13,12 @@ import { tracer } from "../config/tracing.js";
 // Prisma 7 requires an explicit driver adapter (no more implicit
 // env-var URL reading at construction time).
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
-const prisma = new PrismaClient({ adapter });
+// Exported so health.service.ts can reuse this exact pool for its
+// readiness ping instead of opening a second connection just to ask
+// "is Postgres up" — inbox.repository.ts/outbox.repository.ts each
+// have their own separate PrismaClient, but any one of them answers
+// the same yes/no question for readiness purposes.
+export const prisma = new PrismaClient({ adapter });
 
 export interface CreateOrderItemInput {
   menuItemId: string;

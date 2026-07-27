@@ -1,8 +1,10 @@
 import { Router } from 'express';
-import { getHealth } from '../controllers/health.controller.js';
+import { getLiveness, getReadiness, getStartup } from '../controllers/health.controller.js';
 
 const router = Router();
 
-router.get('/', getHealth);
+router.get('/live', getLiveness);
+router.get('/ready', getReadiness);
+router.get('/startup', getStartup);
 
 export default router;

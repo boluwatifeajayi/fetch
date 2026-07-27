@@ -139,7 +139,7 @@ pnpm exec prisma db push >>"$LOG_DIR/auth-service.log" 2>&1
 # tsx watch then fails at runtime with "Cannot find module '.prisma/client/default'".
 pnpm exec prisma generate >>"$LOG_DIR/auth-service.log" 2>&1
 start_node "auth-service" "$ROOT_DIR/services/auth-service"
-wait_for_http "http://localhost:3001/health" "auth-service"
+wait_for_http "http://localhost:3001/health/live" "auth-service"
 
 echo "==> [3/6] Pushing order-service Prisma schema to order_db"
 cd "$ROOT_DIR/services/order-service"
@@ -164,15 +164,15 @@ start_python "restaurant-service" "$ROOT_DIR/services/restaurant-service" 3002
 start_python "driver-matching-service" "$ROOT_DIR/services/driver-matching-service" 3004
 start_python "payment-service" "$ROOT_DIR/services/payment-service" 3005
 
-wait_for_http "http://localhost:3002/health" "restaurant-service"
-wait_for_http "http://localhost:3003/health" "order-service"
-wait_for_http "http://localhost:3004/health" "driver-matching-service"
-wait_for_http "http://localhost:3005/health" "payment-service"
-wait_for_http "http://localhost:3006/health" "notification-service"
+wait_for_http "http://localhost:3002/health/live" "restaurant-service"
+wait_for_http "http://localhost:3003/health/live" "order-service"
+wait_for_http "http://localhost:3004/health/live" "driver-matching-service"
+wait_for_http "http://localhost:3005/health/live" "payment-service"
+wait_for_http "http://localhost:3006/health/live" "notification-service"
 
 echo "==> [6/6] Starting gateway"
 start_node "gateway" "$ROOT_DIR/gateway"
-wait_for_http "http://localhost:3000/health" "gateway"
+wait_for_http "http://localhost:3000/health/live" "gateway"
 
 echo
 echo "All services are up. Gateway: http://localhost:3000"

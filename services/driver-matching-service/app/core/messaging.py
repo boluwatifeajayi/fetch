@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import uuid
@@ -37,6 +38,22 @@ _channel: aio_pika.abc.AbstractChannel | None = None
 _exchange: aio_pika.abc.AbstractExchange | None = None
 
 
+async def is_rabbitmq_connected() -> bool:
+    """Readiness check for /health/ready — deliberately an ACTIVE probe,
+    not `_connection.is_closed`. See payment-service's identical helper
+    for the full rationale: verified live that RobustConnection hides
+    reconnection from callers by design, so `.is_closed` stayed False
+    for over 90 seconds after RabbitMQ was actually stopped."""
+    if _connection is None or _connection.is_closed:
+        return False
+    try:
+        channel = await asyncio.wait_for(_connection.channel(), timeout=2)
+        await channel.close()
+        return True
+    except Exception:
+        return False
+
+
 async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_pika.abc.AbstractExchange]:
     """Connects with aio-pika's robust connection, which automatically
     re-declares exchanges/queues/bindings/consumers after a reconnect —
@@ -44,7 +61,11 @@ async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_
     from the docs alone. Returns (channel, exchange) so the caller can
     declare its own queue/bindings without redeclaring the exchange."""
     global _connection, _channel, _exchange
-    _connection = await aio_pika.connect_robust(rabbitmq_url)
+    # heartbeat=5 (default is 60s) — see payment-service's identical
+    # messaging.py for the full rationale: verified live that without
+    # this, is_rabbitmq_connected() stayed stale for up to a minute
+    # after RabbitMQ actually went down.
+    _connection = await aio_pika.connect_robust(rabbitmq_url, heartbeat=5)
     _channel = await _connection.channel()
     _exchange = await _channel.declare_exchange(EXCHANGE_NAME, aio_pika.ExchangeType.TOPIC, durable=True)
     logger.info(f"connected to RabbitMQ at {rabbitmq_url}, exchange {EXCHANGE_NAME} ready")

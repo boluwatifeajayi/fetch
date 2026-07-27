@@ -33,6 +33,13 @@ const SCHEMA_VERSION = 1;
 
 let channel: Channel | null = null;
 
+// Readiness check for /health/ready — mirrors the same `channel !== null`
+// signal publish() already gates on above, exported rather than
+// duplicated so health.service.ts can't drift out of sync with it.
+export function isRabbitMQConnected(): boolean {
+  return channel !== null;
+}
+
 async function setupChannel(model: RecoveringChannelModel): Promise<void> {
   const ch = await model.createChannel();
   await ch.assertExchange(EXCHANGE, 'topic', { durable: true });

@@ -5,9 +5,11 @@
 import 'dotenv/config';
 import app from './src/app.js';
 import { config } from './src/config/index.js';
+import { markStarted } from './src/services/health.service.js';
 
 const PORT = config.port;
 
 app.listen(PORT, () => {
   console.log(`[auth-service] Server running in ${config.nodeEnv} mode on port ${PORT}`);
+  markStarted();
 });

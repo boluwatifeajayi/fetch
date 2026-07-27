@@ -24,6 +24,7 @@ async def lifespan(app: FastAPI):
     # RabbitMQ. This runs as a background task so a slow/unavailable
     # broker never delays server startup.
     asyncio.create_task(start_consumer())
+    health.mark_started()
     yield
 
 

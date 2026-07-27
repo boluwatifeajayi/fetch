@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, Session
 
 from app.core.config import settings
@@ -13,3 +13,9 @@ def get_db() -> Session:
         yield db
     finally:
         db.close()
+
+
+def ping_database() -> None:
+    """Raises on failure — see restaurant-service's identical helper."""
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
