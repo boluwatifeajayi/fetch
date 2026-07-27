@@ -31,6 +31,15 @@ def ping_redis() -> None:
     _get_client().ping()
 
 
+def close_client() -> None:
+    """Called from main.py's lifespan shutdown so the Redis connection
+    pool doesn't get left dangling when the process exits."""
+    global _client
+    if _client is not None:
+        _client.close()
+        _client = None
+
+
 # The cache is an optimization, not a dependency: every function here fails
 # open (returns None / silently no-ops) instead of raising, so a Redis
 # outage just means every request falls back to Postgres — it never takes

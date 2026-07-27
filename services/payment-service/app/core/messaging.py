@@ -86,6 +86,21 @@ async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_
     return _channel, _exchange
 
 
+async def close() -> None:
+    """Called during graceful shutdown, after the saga-events and DLQ
+    consumers have already been cancelled and drained (see
+    events/consumer.py's stop_consumer()) — closing the connection here
+    just tears down the socket, it isn't responsible for stopping new
+    deliveries itself."""
+    global _connection, _channel, _exchange, _retry_exchange
+    if _connection is not None:
+        await _connection.close()
+    _connection = None
+    _channel = None
+    _exchange = None
+    _retry_exchange = None
+
+
 async def declare_retry_infrastructure(
     channel: aio_pika.abc.AbstractChannel, retry_exchange_name: str, retry_queue_name: str, ttl_ms: int
 ) -> None:

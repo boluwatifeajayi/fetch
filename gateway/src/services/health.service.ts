@@ -16,9 +16,14 @@ export interface ReadinessStatus {
 // bound — see auth-service's identical-in-spirit health.service.ts for
 // the full rationale (distinct from liveness/readiness).
 let appStarted = false;
+let shuttingDown = false;
 
 export function markStarted(): void {
   appStarted = true;
+}
+
+export function markShuttingDown(): void {
+  shuttingDown = true;
 }
 
 export const checkLiveness = (): HealthStatus => ({
@@ -45,7 +50,7 @@ export const checkStartup = (): HealthStatus => ({
 // their state into the gateway's would conflate "can the gateway itself
 // serve traffic" with "is the whole system healthy."
 export const checkReadiness = (): ReadinessStatus => ({
-  status: 'UP',
+  status: shuttingDown ? 'DOWN' : 'UP',
   service: 'gateway',
   timestamp: new Date().toISOString(),
   checks: {},

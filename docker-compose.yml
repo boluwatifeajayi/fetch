@@ -3,6 +3,11 @@ services:
     build: ./gateway
     container_name: fetch-gateway
     restart: unless-stopped
+    # Longer than Docker's 10s default: gives an in-flight HTTP request
+    # (Test 1's "docker stop mid-request" scenario) real room to finish
+    # before SIGKILL, on top of this process's own ~8s force-exit safety
+    # timeout (see server.ts) which fires first in the common case.
+    stop_grace_period: 30s
     depends_on:
       - restaurant-service
       - order-api
@@ -188,6 +193,9 @@ services:
     build: ./services/restaurant-service
     container_name: fetch-restaurant-service
     restart: unless-stopped
+    # See gateway's identical note — room for an in-flight request to
+    # finish before SIGKILL, beyond uvicorn's own graceful-shutdown window.
+    stop_grace_period: 30s
     depends_on:
       - postgres
       - redis
@@ -227,6 +235,9 @@ services:
       dockerfile: services/order-service/Dockerfile
     container_name: fetch-order-api
     restart: unless-stopped
+    # See gateway's identical note — this is the container Test 1 targets
+    # directly (`docker stop order-api` mid-request).
+    stop_grace_period: 30s
     command: ["node", "dist/server.js"]
     depends_on:
       - postgres
@@ -271,6 +282,10 @@ services:
       context: .
       dockerfile: services/order-service/Dockerfile
     restart: unless-stopped
+    # Room for an in-flight saga message or outbox poll cycle to finish
+    # (ack/nack, publish, commit) before SIGKILL — see worker.ts's
+    # shutdown sequence.
+    stop_grace_period: 30s
     command: ["node", "dist/worker.js"]
     depends_on:
       - postgres
@@ -306,6 +321,8 @@ services:
       dockerfile: services/driver-matching-service/Dockerfile
     container_name: fetch-driver-api
     restart: unless-stopped
+    # See gateway's identical note.
+    stop_grace_period: 30s
     command: ["sh", "-c", "uvicorn app.main:app --host $$HOST --port $$PORT"]
     depends_on:
       - postgres
@@ -335,6 +352,9 @@ services:
       context: .
       dockerfile: services/driver-matching-service/Dockerfile
     restart: unless-stopped
+    # Room for an in-flight saga message to finish before SIGKILL — see
+    # events/consumer.py's stop_consumer().
+    stop_grace_period: 30s
     command: ["sh", "-c", "uvicorn app.worker_main:app --host $$HOST --port $$WORKER_PORT"]
     depends_on:
       - postgres
@@ -368,6 +388,8 @@ services:
       dockerfile: services/payment-service/Dockerfile
     container_name: fetch-payment-api
     restart: unless-stopped
+    # See gateway's identical note.
+    stop_grace_period: 30s
     command: ["sh", "-c", "uvicorn app.main:app --host $$HOST --port $$PORT"]
     depends_on:
       - postgres
@@ -401,6 +423,11 @@ services:
       context: .
       dockerfile: services/payment-service/Dockerfile
     restart: unless-stopped
+    # This is the container Test 2 targets directly (`docker stop
+    # payment-worker` mid-message) — room for the in-flight saga-events
+    # or DLQ message to finish (ack/nack) before SIGKILL. See
+    # events/consumer.py's stop_consumer().
+    stop_grace_period: 30s
     command: ["sh", "-c", "uvicorn app.worker_main:app --host $$HOST --port $$WORKER_PORT"]
     depends_on:
       - postgres
@@ -434,6 +461,8 @@ services:
       dockerfile: services/notification-service/Dockerfile
     container_name: fetch-notification-api
     restart: unless-stopped
+    # See gateway's identical note.
+    stop_grace_period: 30s
     command: ["node", "dist/server.js"]
     environment:
       PORT: 3006
@@ -461,6 +490,9 @@ services:
       context: .
       dockerfile: services/notification-service/Dockerfile
     restart: unless-stopped
+    # Room for an in-flight order-lifecycle message to finish before
+    # SIGKILL — see events/consumer.ts's closeConsumer().
+    stop_grace_period: 30s
     command: ["node", "dist/worker.js"]
     depends_on:
       - rabbitmq

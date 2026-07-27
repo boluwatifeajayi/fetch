@@ -14,11 +14,17 @@ start_time = time.time()
 # restaurant-service's identical-in-spirit health.py for the full
 # rationale (distinct from liveness/readiness).
 _app_started = False
+_shutting_down = False
 
 
 def mark_started() -> None:
     global _app_started
     _app_started = True
+
+
+def mark_shutting_down() -> None:
+    global _shutting_down
+    _shutting_down = True
 
 
 def _uptime() -> float:
@@ -64,6 +70,15 @@ def _check_postgres() -> dict:
 # now.
 @router.get("/ready")
 def get_readiness():
+    if _shutting_down:
+        body = {
+            "status": "DOWN",
+            "service": "driver-api",
+            "timestamp": datetime.utcnow().isoformat(),
+            "checks": {},
+        }
+        return JSONResponse(status_code=503, content=body)
+
     checks = {"postgres": _check_postgres()}
     all_up = all((not c["critical"]) or c["status"] == "UP" for c in checks.values())
     body = {

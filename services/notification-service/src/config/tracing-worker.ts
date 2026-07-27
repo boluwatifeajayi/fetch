@@ -15,11 +15,14 @@ import { W3CTraceContextPropagator } from '@opentelemetry/core';
 const SERVICE_NAME = 'notification-service-worker';
 const OTLP_ENDPOINT = process.env.OTEL_EXPORTER_OTLP_ENDPOINT || 'http://localhost:4318/v1/traces';
 
-const provider = new NodeTracerProvider({
+// Exported so worker.ts can call .shutdown() on it during graceful
+// shutdown — flushes any spans still sitting in the BatchSpanProcessor's
+// buffer instead of dropping them when the process exits.
+export const tracerProvider = new NodeTracerProvider({
   resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME }),
   spanProcessors: [new BatchSpanProcessor(new OTLPTraceExporter({ url: OTLP_ENDPOINT }))],
 });
-provider.register();
+tracerProvider.register();
 propagation.setGlobalPropagator(new W3CTraceContextPropagator());
 
 export const tracer = trace.getTracer(SERVICE_NAME);

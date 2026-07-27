@@ -16,11 +16,17 @@ start_time = time.time()
 # liveness (is the process alive) and readiness (are today's dependencies
 # reachable). See the Health Checks README section for the full rationale.
 _app_started = False
+_shutting_down = False
 
 
 def mark_started() -> None:
     global _app_started
     _app_started = True
+
+
+def mark_shutting_down() -> None:
+    global _shutting_down
+    _shutting_down = True
 
 
 def _uptime() -> float:
@@ -73,6 +79,15 @@ def _check_redis() -> dict:
 
 @router.get("/ready")
 def get_readiness():
+    if _shutting_down:
+        body = {
+            "status": "DOWN",
+            "service": "restaurant-service",
+            "timestamp": datetime.utcnow().isoformat(),
+            "checks": {},
+        }
+        return JSONResponse(status_code=503, content=body)
+
     checks = {"postgres": _check_postgres(), "redis": _check_redis()}
     all_up = all((not c["critical"]) or c["status"] == "UP" for c in checks.values())
     body = {

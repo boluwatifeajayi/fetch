@@ -16,6 +16,11 @@ const RABBITMQ_URL = config.rabbitmqUrl;
 const QUEUE = 'order-service.saga-events';
 const inboxRepository = new InboxRepository();
 
+let connectionModel: RecoveringChannelModel | null = null;
+let consumerChannel: Channel | null = null;
+let consumerTag: string | null = null;
+let inFlightCount = 0;
+
 const eventsConsumedTotal = meter.createCounter('events_consumed_total', {
   description: 'Events received by this consumer',
 });
@@ -38,11 +43,40 @@ async function setupConsumer(model: RecoveringChannelModel): Promise<void> {
   await channel.bindQueue(queue, EXCHANGE, 'driver.assigned');
   await channel.bindQueue(queue, EXCHANGE, 'payment.refunded');
 
-  channel.consume(queue, (msg) => {
-    if (msg) handleMessage(msg, channel);
+  consumerChannel = channel;
+  const { consumerTag: tag } = await channel.consume(queue, (msg) => {
+    if (msg) {
+      inFlightCount++;
+      handleMessage(msg, channel).finally(() => {
+        inFlightCount--;
+      });
+    }
   });
+  consumerTag = tag;
 
   logger.info({ exchange: EXCHANGE, queue }, 'consuming saga events from RabbitMQ');
+}
+
+// Called during graceful shutdown: channel.cancel() stops new
+// deliveries on this channel without disrupting a handleMessage()
+// callback already in flight, so the in-flight-counter drain below
+// only ever has to wait for handlers that were already running, never
+// a growing set. Bounded by a timeout since a stuck handler (e.g. a
+// hung DB query) shouldn't block the process from exiting forever.
+export async function closeConsumer(): Promise<void> {
+  if (consumerChannel && consumerTag) {
+    await consumerChannel.cancel(consumerTag);
+  }
+
+  const drainDeadline = Date.now() + 5000;
+  while (inFlightCount > 0 && Date.now() < drainDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  if (connectionModel) {
+    await connectionModel.close();
+    connectionModel = null;
+  }
 }
 
 async function handleMessage(msg: ConsumeMessage, channel: Channel): Promise<void> {
@@ -135,6 +169,7 @@ export function initConsumer(): void {
   amqp
     .connect(RABBITMQ_URL, { recovery: true })
     .then(async (model) => {
+      connectionModel = model;
       await setupConsumer(model);
       model.on('connect', () => {
         logger.info('RabbitMQ reconnected, re-establishing saga consumer');

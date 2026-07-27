@@ -50,6 +50,9 @@ meter.createObservableGauge('outbox_backlog', {
 });
 
 let channel: Channel | null = null;
+let connectionModel: RecoveringChannelModel | null = null;
+let pollIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let pollInFlight = false;
 // Set at the end of every pollOnce() call (success or failure — this
 // just proves the loop itself is still ticking, not that publishing is
 // succeeding), read by the worker's /health/ready to distinguish "the
@@ -86,9 +89,22 @@ async function pollOnce(): Promise<void> {
     return;
   }
 
-  // Narrowed once here: `channel` is a mutable module-level variable, so
-  // TypeScript can't carry the `if (!channel) return` guard's narrowing
-  // through the async closure below on its own.
+  pollInFlight = true;
+  try {
+    await pollOnceInner();
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+async function pollOnceInner(): Promise<void> {
+  // Re-checked here (pollOnce() above already confirmed it) purely so
+  // TypeScript can narrow `channel` to non-null for the closure below —
+  // it's a mutable module-level variable, so narrowing doesn't carry
+  // across the pollOnce()/pollOnceInner() function boundary on its own.
+  if (!channel) {
+    return;
+  }
   const activeChannel = channel;
 
   const rows = await outboxRepository.findUnpublished(BATCH_SIZE);
@@ -168,6 +184,7 @@ export function startOutboxPublisher(): void {
     .connect(RABBITMQ_URL, { recovery: true })
     .then(async (model) => {
       logger.info({ url: RABBITMQ_URL }, 'outbox publisher: connected to RabbitMQ');
+      connectionModel = model;
       await setupChannel(model);
 
       model.on('connect', () => {
@@ -206,8 +223,32 @@ export function startOutboxPublisher(): void {
       );
     });
 
-  setInterval(() => {
+  pollIntervalHandle = setInterval(() => {
     pollOnce().catch((err) => logger.error({ err: (err as Error).message }, 'outbox poll cycle failed'));
   }, POLL_INTERVAL_MS);
   logger.info({ intervalMs: POLL_INTERVAL_MS }, 'outbox publisher: polling started');
+}
+
+// Called during graceful shutdown: stop scheduling new poll cycles
+// first, then wait for whatever pollOnce() invocation is already
+// in-flight to finish (it's making RabbitMQ publishes and Postgres
+// writes — not something to cut off mid-batch) before closing the
+// connection. Bounded by a timeout since a stuck poll shouldn't block
+// process exit forever.
+export async function stopOutboxPublisher(): Promise<void> {
+  if (pollIntervalHandle) {
+    clearInterval(pollIntervalHandle);
+    pollIntervalHandle = null;
+  }
+
+  const drainDeadline = Date.now() + 5000;
+  while (pollInFlight && Date.now() < drainDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  channel = null;
+  if (connectionModel) {
+    await connectionModel.close();
+    connectionModel = null;
+  }
 }

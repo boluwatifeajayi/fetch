@@ -16,9 +16,14 @@ export interface ReadinessStatus {
 // bound — see auth-service's identical-in-spirit health.service.ts for
 // the full rationale (distinct from liveness/readiness).
 let appStarted = false;
+let shuttingDown = false;
 
 export function markStarted(): void {
   appStarted = true;
+}
+
+export function markShuttingDown(): void {
+  shuttingDown = true;
 }
 
 export const checkLiveness = (): HealthStatus => ({
@@ -42,7 +47,7 @@ export const checkStartup = (): HealthStatus => ({
 // here. Always UP with an empty checks map, same reasoning as gateway's
 // identical-in-spirit health.service.ts.
 export const checkReadiness = (): ReadinessStatus => ({
-  status: 'UP',
+  status: shuttingDown ? 'DOWN' : 'UP',
   service: 'notification-api',
   timestamp: new Date().toISOString(),
   checks: {},

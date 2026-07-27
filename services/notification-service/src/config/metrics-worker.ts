@@ -12,7 +12,10 @@ const SERVICE_NAME = 'notification-service-worker';
 const OTLP_METRICS_ENDPOINT =
   process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT || 'http://localhost:4318/v1/metrics';
 
-const provider = new MeterProvider({
+// Exported so worker.ts can call .shutdown() on it during graceful
+// shutdown — flushes any counters/histograms recorded since the last
+// periodic export instead of losing that last sliver on exit.
+export const meterProvider = new MeterProvider({
   resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: SERVICE_NAME }),
   readers: [
     new PeriodicExportingMetricReader({
@@ -21,6 +24,6 @@ const provider = new MeterProvider({
     }),
   ],
 });
-metrics.setGlobalMeterProvider(provider);
+metrics.setGlobalMeterProvider(meterProvider);
 
 export const meter = metrics.getMeter(SERVICE_NAME);
