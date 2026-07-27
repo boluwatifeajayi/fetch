@@ -358,16 +358,48 @@ Build Event → Validate Against Schema → Valid? → YES → Publish
 
 ## Health Endpoints
 
-Every service exposes `GET /health`:
+A single `GET /health` answers one question badly: "is the process alive" and "can it actually do its job right now" get conflated into one status, which is exactly backwards for how a container orchestrator needs to treat them — restarting a process that's alive but can't reach its database doesn't fix anything, and pulling a process out of the load balancer just because it's mid-boot is premature. Every service now exposes three separate endpoints instead, each answering a different question:
+
+| Endpoint | Question | Checks dependencies? | On failure |
+|---|---|---|---|
+| `GET /health/live` | Is the process alive and able to handle HTTP? | No — never fails once the server is listening | Never returns non-200 |
+| `GET /health/startup` | Has the service finished its one-time boot sequence? | No | `503` while still starting, `200` once done |
+| `GET /health/ready` | Can this instance actually serve traffic right now? | Yes | `503` if any critical dependency is down |
+
+`/health/live` and `/health/startup` always return `200` once the HTTP server is up (`start.sh` and Docker's own `HEALTHCHECK` directives poll `/health/live` for exactly this reason — a dependency blip shouldn't make an orchestrator kill and restart a perfectly healthy process). `/health/ready` is the only one that reflects the outside world, and returns a detailed per-dependency report, e.g.:
 
 ```json
 {
-  "status": "UP",
-  "service": "auth-service",
-  "timestamp": "2026-07-23T16:00:00.000Z",
-  "uptime": 42.1
+  "status": "DOWN",
+  "service": "payment-service",
+  "timestamp": "2026-07-27T12:03:58.719Z",
+  "checks": {
+    "postgres": { "status": "DOWN", "critical": true, "error": "connection refused" },
+    "rabbitmq": { "status": "UP", "critical": true }
+  }
 }
 ```
+
+Each check carries a `critical` flag rather than every dependency automatically gating readiness — overall `status` only flips to `DOWN` (and the HTTP status to `503`) if a *critical* check fails:
+
+| Service | Checks | Notes |
+|---|---|---|
+| gateway | — | Pure HTTP proxy, owns no dependency of its own. `/health/ready` always `200` with an empty `checks` map — each proxied service exposes its own readiness independently, and folding their state into the gateway's would conflate "can the gateway serve traffic" with "is the whole system healthy." |
+| auth-service | postgres (critical) | |
+| restaurant-service | postgres (critical), redis (**non-critical**) | `app/core/cache.py`'s cache-aside helpers already fail open on a Redis outage and fall back to Postgres — readiness would be lying if a cache miss took this instance out of the load balancer. |
+| order-service | postgres (critical), rabbitmq (critical) | RabbitMQ is critical here even though the Outbox pattern means order *creation* itself survives a broker outage (rows just queue up in `outbox_events`) — "not ready" is still the right response to "I can't publish or consume saga events right now." |
+| driver-matching-service | postgres (critical), rabbitmq (critical) | |
+| payment-service | postgres (critical), rabbitmq (critical) | |
+| notification-service | rabbitmq (critical) | No database — a pure consumer/dispatcher. |
+
+**Postgres** is checked with a real `SELECT 1` against the same connection pool each service already uses for its normal queries (Prisma's `$queryRaw` for the Node/Prisma services, SQLAlchemy's `engine.connect()` for the Python services) — not a second, separate connection just for health checks.
+
+**RabbitMQ** turned out to be more subtle than a boolean flag. The two amqplib-based services (order-service, notification-service) track connection state via `'connect'`/`'disconnect'` event handlers, which fire promptly. The two aio_pika-based services (driver-matching-service, payment-service) originally read `_connection.is_closed` — this looked reasonable but **verified live that it's wrong**: aio_pika's `RobustConnection` deliberately hides reconnection from callers (that's the entire point of "robust" — publish/consume code shouldn't have to care about transient reconnects), so `is_closed` stayed `False` for over 90 seconds straight after RabbitMQ was actually stopped. Fixed by making the check active instead — open a throwaway channel and close it, timing out after 2 seconds — which correctly flipped to `DOWN` within a few seconds of the outage and recovered correctly once RabbitMQ came back. Also dropped both services' AMQP heartbeat from the 60-second default to 5 seconds, since the underlying connection still needs *some* mechanism to eventually notice a dead socket even with an active probe layered on top.
+
+**Verified live**, with real infrastructure stopped and started, not simulated:
+- Stopped Postgres: `/health/live` stayed `200` on every affected service; `/health/ready` flipped to `503` on all 5 Postgres-owning services within one request, each reporting `postgres: DOWN` with the real driver error; restaurant-service's `redis: UP` stayed unaffected since it's non-critical; gateway and notification-service (no Postgres dependency) were untouched. Restarted Postgres — every service's readiness recovered to `200` automatically, no restart needed.
+- Stopped RabbitMQ: all 4 dependent services (order, driver-matching, payment, notification) flipped to `503` within 3 seconds. Restarted RabbitMQ — the two aio_pika services recovered within a few seconds (5s `reconnect_interval`), the two amqplib services within about 20 seconds (exponential backoff) — all four self-healed with no manual intervention.
+- Confirmed via Prometheus/Grafana (Dashboard 5 — Infrastructure, from the Grafana phase): stopping Postgres and RabbitMQ together dropped `pg_up` to `0` and flipped the `rabbitmq` scrape target to `down` within one scrape interval, and both the PostgreSQL Connections and RabbitMQ Connections panels went empty — the same outage, visible from the infrastructure layer independently of any one service's own `/health/ready` response. Both recovered to reporting real data again once the containers came back.
 
 ---
 

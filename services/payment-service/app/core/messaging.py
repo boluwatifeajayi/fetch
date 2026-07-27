@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import uuid
@@ -41,6 +42,29 @@ _exchange: aio_pika.abc.AbstractExchange | None = None
 _retry_exchange: aio_pika.abc.AbstractExchange | None = None
 
 
+async def is_rabbitmq_connected() -> bool:
+    """Readiness check for /health/ready. Deliberately an ACTIVE probe
+    (open a throwaway channel, close it) rather than reading
+    `_connection.is_closed` — verified live that RobustConnection hides
+    reconnection from callers by design: after stopping RabbitMQ,
+    `.is_closed` stayed False for over 90 seconds straight (the whole
+    point of "robust" is that transient disconnects are invisible to
+    application code), while opening a channel started failing within
+    a few seconds and recovered correctly once RabbitMQ came back. The
+    passive flag is fine for publish/consume code, which really does
+    want to not care about transient reconnects — but it's the wrong
+    signal for "is this actually connected right now."
+    """
+    if _connection is None or _connection.is_closed:
+        return False
+    try:
+        channel = await asyncio.wait_for(_connection.channel(), timeout=2)
+        await channel.close()
+        return True
+    except Exception:
+        return False
+
+
 async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_pika.abc.AbstractExchange]:
     """Connects with aio-pika's robust connection, which automatically
     re-declares exchanges/queues/bindings/consumers after a reconnect —
@@ -48,7 +72,14 @@ async def connect(rabbitmq_url: str) -> tuple[aio_pika.abc.AbstractChannel, aio_
     from the docs alone. Returns (channel, exchange) so the caller can
     declare its own queue/bindings without redeclaring the exchange."""
     global _connection, _channel, _exchange
-    _connection = await aio_pika.connect_robust(rabbitmq_url)
+    # heartbeat=5 (default is 60s): is_rabbitmq_connected() above only
+    # reflects reality once the connection itself notices it's dead —
+    # verified live that with the default heartbeat, stopping RabbitMQ
+    # left `_connection.is_closed` reporting False (stale) for up to a
+    # minute, which would make /health/ready lie about readiness for
+    # that whole window. A tighter heartbeat trades a little extra
+    # keepalive traffic for detection within a few seconds instead.
+    _connection = await aio_pika.connect_robust(rabbitmq_url, heartbeat=5)
     _channel = await _connection.channel()
     _exchange = await _channel.declare_exchange(EXCHANGE_NAME, aio_pika.ExchangeType.TOPIC, durable=True)
     logger.info(f"connected to RabbitMQ at {rabbitmq_url}, exchange {EXCHANGE_NAME} ready")

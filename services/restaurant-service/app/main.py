@@ -17,6 +17,7 @@ logger = configure_logging("restaurant-service")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await load_public_key(app)
+    health.mark_started()
     yield
 
 

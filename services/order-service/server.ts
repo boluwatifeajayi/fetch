@@ -12,6 +12,7 @@ import { config } from './src/config/index.js';
 import { loadPublicKey } from './src/middleware/auth-middleware.js';
 import { initMessaging } from './src/events/publisher.js';
 import { initConsumer } from './src/events/consumer.js';
+import { markStarted } from './src/services/health.service.js';
 
 const PORT = config.port;
 
@@ -33,4 +34,5 @@ initConsumer();
 
 app.listen(PORT, () => {
   console.log(`[order-service] Server running in ${config.nodeEnv} mode on port ${PORT}`);
+  markStarted();
 });

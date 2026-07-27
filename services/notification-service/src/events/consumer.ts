@@ -18,6 +18,17 @@ const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost:5672';
 const EXCHANGE = 'saga-events';
 const QUEUE = 'notification-service.order-events';
 
+// Readiness check for /health/ready. Unlike order-service's publisher.ts
+// (which already tracked a module-level `channel` for publish() to gate
+// on), this consumer only ever held its channel inside setupConsumer's
+// closure — this flag is new, flipped alongside the 'connect'/
+// 'disconnect' handlers below.
+let rabbitMQConnected = false;
+
+export function isRabbitMQConnected(): boolean {
+  return rabbitMQConnected;
+}
+
 // Same reasoning as order-service's own reconnect handling: amqplib's
 // built-in recovery (exponential backoff + jitter) handles reconnects;
 // the 'connect' event only fires on *re*-connects, so the initial
@@ -157,14 +168,20 @@ export function initConsumer(): void {
     .then(async (model) => {
       logger.info({ url: RABBITMQ_URL }, 'connected to RabbitMQ');
       await setupConsumer(model);
+      rabbitMQConnected = true;
 
       model.on('connect', () => {
         logger.info('RabbitMQ reconnected, re-establishing consumer');
-        setupConsumer(model).catch((err) =>
-          logger.error({ err: (err as Error).message }, 'failed to re-establish RabbitMQ consumer after reconnect')
-        );
+        setupConsumer(model)
+          .then(() => {
+            rabbitMQConnected = true;
+          })
+          .catch((err) =>
+            logger.error({ err: (err as Error).message }, 'failed to re-establish RabbitMQ consumer after reconnect')
+          );
       });
       model.on('disconnect', (err: Error) => {
+        rabbitMQConnected = false;
         logger.warn({ err: err?.message }, 'RabbitMQ disconnected — order events will queue up until reconnected');
       });
       model.on('reconnect-failed', (err: Error) => {

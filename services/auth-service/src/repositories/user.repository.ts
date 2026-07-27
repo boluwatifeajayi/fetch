@@ -4,7 +4,10 @@ import { PrismaPg } from "@prisma/adapter-pg";
 // Prisma 7 requires an explicit driver adapter (no more implicit
 // env-var URL reading at construction time).
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
-const prisma = new PrismaClient({ adapter });
+// Exported so health.service.ts can reuse this exact pool for its
+// readiness ping instead of opening a second connection just to ask
+// "is Postgres up".
+export const prisma = new PrismaClient({ adapter });
 
 export class UserRepository {
   async findByEmail(email: string) {

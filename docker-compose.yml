@@ -22,6 +22,22 @@ services:
       NOTIFICATION_SERVICE_URL: http://notification-service:3006
     ports:
       - "3000:3000"
+    # Compose only supports one healthcheck per service (unlike K8s's
+    # separate liveness/readiness/startup probes) — /health/live is the
+    # right one to wire here since it's Docker's own signal to restart an
+    # unresponsive container, not to gate traffic on downstream state.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://localhost:3000/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   postgres:
     image: postgres:16
@@ -181,6 +197,18 @@ services:
       AUTH_SERVICE_URL: http://auth-service:3001
     ports:
       - "3002:3002"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:3002/health/live').status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   order-service:
     build: ./services/order-service
@@ -201,6 +229,18 @@ services:
       RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3003:3003"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://localhost:3003/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   driver-matching-service:
     build: ./services/driver-matching-service
@@ -217,6 +257,18 @@ services:
       RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3004:3004"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:3004/health/live').status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   payment-service:
     build: ./services/payment-service
@@ -233,6 +285,18 @@ services:
       RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3005:3005"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:3005/health/live').status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   notification-service:
     build: ./services/notification-service
@@ -246,6 +310,18 @@ services:
       RABBITMQ_URL: amqp://rabbitmq:5672
     ports:
       - "3006:3006"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://localhost:3006/health/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
 volumes:
   pgdata:
