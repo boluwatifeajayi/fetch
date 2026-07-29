@@ -1,0 +1,16 @@
+# Non-sensitive auth-service config. The RS256 key paths point at
+# where secret.yaml's private.pem/public.pem get mounted in the
+# container (see deployment.yaml's volumeMount) — the key *paths* are
+# not secret, only the key *contents* are, which is why they live here
+# and not in the Secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-config
+data:
+  PORT: "3001"
+  NODE_ENV: "production"
+  JWT_PRIVATE_KEY_PATH: "/app/keys/private.pem"
+  JWT_PUBLIC_KEY_PATH: "/app/keys/public.pem"
+  JWT_EXPIRES_IN: "15m"
+  CORS_ALLOWED_ORIGINS: "http://localhost:5173"
