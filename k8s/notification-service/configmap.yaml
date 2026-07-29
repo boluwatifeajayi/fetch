@@ -6,4 +6,6 @@ data:
   PORT: "3006"
   WORKER_PORT: "3016"
   NODE_ENV: "production"
-  RABBITMQ_URL: "amqp://host.docker.internal:5672"
+  RABBITMQ_URL: "amqp://rabbitmq:5672"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318/v1/traces"
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://otel-collector:4318/v1/metrics"
