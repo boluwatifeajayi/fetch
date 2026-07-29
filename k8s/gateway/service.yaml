@@ -1,0 +1,17 @@
+# Gives the gateway Pods a stable address — ClusterIP for other
+# in-cluster services to reach ("gateway" from DNS), plus a NodePort so
+# the kind node's port-mapped host port (see k8s/kind-cluster.yaml,
+# hostPort 8080 -> nodePort 30000) can reach it from outside the cluster,
+# same role docker-compose's own port mapping played before.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  type: NodePort
+  selector:
+    app: gateway
+  ports:
+    - port: 3000
+      targetPort: 3000
+      nodePort: 30000
