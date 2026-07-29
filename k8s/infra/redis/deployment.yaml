@@ -1,0 +1,36 @@
+# No PVC — matches docker-compose.yml's own redis service, which never
+# mounted a data volume either. Both restaurant-service's cache-aside
+# reads and the gateway's rate-limit counters are designed to tolerate
+# Redis restarting empty (fail-open cache, sliding window just starts
+# fresh) — this was never meant to be durable storage.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels:
+    app: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
