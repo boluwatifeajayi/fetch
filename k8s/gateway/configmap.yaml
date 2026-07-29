@@ -9,15 +9,16 @@ data:
   PORT: "3000"
   NODE_ENV: "production"
   LOG_LEVEL: "info"
-  # Everything below except auth-service still runs via docker-compose
-  # on the host, reached over host.docker.internal — swap each one to
-  # its in-cluster Service DNS name as it migrates in turn.
+  # Every backend has migrated into the cluster now — all in-cluster
+  # Service DNS names. Only Postgres/Redis/RabbitMQ (and the observability
+  # stack) are still docker-compose infra, reached over
+  # host.docker.internal by each service directly, not through the gateway.
   AUTH_SERVICE_URL: "http://auth-service:3001"
-  RESTAURANT_SERVICE_URL: "http://host.docker.internal:3002"
-  ORDER_SERVICE_URL: "http://host.docker.internal:3003"
-  DRIVER_SERVICE_URL: "http://host.docker.internal:3004"
-  PAYMENT_SERVICE_URL: "http://host.docker.internal:3005"
-  NOTIFICATION_SERVICE_URL: "http://host.docker.internal:3006"
+  RESTAURANT_SERVICE_URL: "http://restaurant-service:3002"
+  ORDER_SERVICE_URL: "http://order-api:3003"
+  DRIVER_SERVICE_URL: "http://driver-api:3004"
+  PAYMENT_SERVICE_URL: "http://payment-api:3005"
+  NOTIFICATION_SERVICE_URL: "http://notification-api:3006"
   REDIS_URL: "redis://host.docker.internal:6379/1"
   CORS_ALLOWED_ORIGINS: "http://localhost:5173"
   OTEL_EXPORTER_OTLP_ENDPOINT: "http://host.docker.internal:4318/v1/traces"
