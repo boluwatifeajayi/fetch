@@ -1,0 +1,12 @@
+# Mounted at /etc/rabbitmq/conf.d/99-prometheus.conf — same file
+# docker-compose.yml mounted directly. Switches on per-queue metrics
+# (Prometheus's default is cluster-wide aggregates only), needed to
+# tell the retry queue, DLQ, and each service's saga-events queue apart
+# on Dashboard 3 (Messaging).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+data:
+  99-prometheus.conf: |
+    prometheus.return_per_object_metrics = true

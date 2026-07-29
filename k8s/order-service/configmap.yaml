@@ -11,7 +11,7 @@ data:
   NODE_ENV: "production"
   AUTH_SERVICE_URL: "http://auth-service:3001"
   RESTAURANT_SERVICE_URL: "http://restaurant-service:3002"
-  # RabbitMQ hasn't migrated into the cluster yet — still the
-  # docker-compose container, reached across the kind<->host boundary.
-  RABBITMQ_URL: "amqp://host.docker.internal:5672"
+  RABBITMQ_URL: "amqp://rabbitmq:5672"
   CORS_ALLOWED_ORIGINS: "http://localhost:5173"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318/v1/traces"
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://otel-collector:4318/v1/metrics"

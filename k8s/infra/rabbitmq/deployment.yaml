@@ -1,0 +1,50 @@
+# No PVC — matches docker-compose.yml's own rabbitmq service (config
+# file mounted, no data volume): queues/messages don't survive a
+# restart either way, consistent with this being a learning stack, not
+# a production broker.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rabbitmq
+  template:
+    metadata:
+      labels:
+        app: rabbitmq
+    spec:
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4-management
+          ports:
+            - containerPort: 5672
+              name: amqp
+            - containerPort: 15672
+              name: management
+            - containerPort: 15692
+              name: prometheus
+          volumeMounts:
+            - name: config
+              mountPath: /etc/rabbitmq/conf.d/99-prometheus.conf
+              subPath: 99-prometheus.conf
+          readinessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            timeoutSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: rabbitmq-config
