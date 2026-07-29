@@ -1,0 +1,14 @@
+# Only order-api gets a Service — the gateway (and, eventually, other
+# in-cluster clients) only ever talks to a service's *-api Deployment;
+# order-worker has no business HTTP surface for anything to reach.
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-api
+spec:
+  type: ClusterIP
+  selector:
+    app: order-api
+  ports:
+    - port: 3003
+      targetPort: 3003
