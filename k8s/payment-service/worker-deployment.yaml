@@ -1,0 +1,53 @@
+# payment-worker: the saga consumer — charges on order.created,
+# compensating refunds on driver.assignment_failed. No Service in
+# front of it, same reasoning as order-worker.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-worker
+  labels:
+    app: payment-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payment-worker
+  template:
+    metadata:
+      labels:
+        app: payment-worker
+    spec:
+      containers:
+        - name: payment-worker
+          image: fetch-payment-worker:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "uvicorn app.worker_main:app --host $HOST --port $WORKER_PORT"]
+          ports:
+            - containerPort: 3015
+          envFrom:
+            - configMapRef:
+                name: payment-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: payment-secret
+                  key: DATABASE_URL
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 3015
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 3015
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: 3015
+            failureThreshold: 30
+            periodSeconds: 1

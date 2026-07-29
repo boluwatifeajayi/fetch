@@ -1,0 +1,52 @@
+# payment-api: pure Postgres CRUD, no RabbitMQ connection — charging
+# and refunds are saga-consumer-triggered (see worker-deployment.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-api
+  labels:
+    app: payment-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: payment-api
+  template:
+    metadata:
+      labels:
+        app: payment-api
+    spec:
+      containers:
+        - name: payment-api
+          image: fetch-payment-api:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "uvicorn app.main:app --host $HOST --port $PORT"]
+          ports:
+            - containerPort: 3005
+          envFrom:
+            - configMapRef:
+                name: payment-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: payment-secret
+                  key: DATABASE_URL
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 3005
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 3005
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: 3005
+            failureThreshold: 30
+            periodSeconds: 1
