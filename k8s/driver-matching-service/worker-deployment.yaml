@@ -1,0 +1,53 @@
+# driver-worker: the saga consumer — payment.succeeded in,
+# driver.assigned/driver.assignment_failed out. No Service in front of
+# it, same reasoning as order-worker.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: driver-worker
+  labels:
+    app: driver-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: driver-worker
+  template:
+    metadata:
+      labels:
+        app: driver-worker
+    spec:
+      containers:
+        - name: driver-worker
+          image: fetch-driver-worker:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "uvicorn app.worker_main:app --host $HOST --port $WORKER_PORT"]
+          ports:
+            - containerPort: 3014
+          envFrom:
+            - configMapRef:
+                name: driver-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: driver-secret
+                  key: DATABASE_URL
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 3014
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 3014
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: 3014
+            failureThreshold: 30
+            periodSeconds: 1
