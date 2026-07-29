@@ -9,11 +9,10 @@ data:
   PORT: "3000"
   NODE_ENV: "production"
   LOG_LEVEL: "info"
-  # Nothing else is deployed to the cluster yet (Step 1 of the migration:
-  # gateway only) — these still point at the docker-compose services
-  # running on the host. Update each one to its in-cluster Service DNS
-  # name (e.g. http://auth-service:3001) as that service migrates.
-  AUTH_SERVICE_URL: "http://host.docker.internal:3001"
+  # Everything below except auth-service still runs via docker-compose
+  # on the host, reached over host.docker.internal — swap each one to
+  # its in-cluster Service DNS name as it migrates in turn.
+  AUTH_SERVICE_URL: "http://auth-service:3001"
   RESTAURANT_SERVICE_URL: "http://host.docker.internal:3002"
   ORDER_SERVICE_URL: "http://host.docker.internal:3003"
   DRIVER_SERVICE_URL: "http://host.docker.internal:3004"

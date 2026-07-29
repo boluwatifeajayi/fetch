@@ -5,8 +5,10 @@ RUN npm install -g pnpm
 
 WORKDIR /app
 
-# Copy lockfile and package config
-COPY package.json pnpm-lock.yaml* ./
+# Copy lockfile, package config, and workspace config (pnpm-workspace.yaml's
+# allowBuilds is what lets bcrypt's native addon actually compile below —
+# without it in the build context yet, pnpm silently skips install scripts).
+COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml ./
 
 # Install dependencies
 RUN pnpm install
@@ -14,11 +16,19 @@ RUN pnpm install
 # Copy code
 COPY . .
 
+# Generate the Prisma client. Must happen after COPY (needs prisma/schema.prisma)
+# and before the build (generated types are imported by TS source) — same
+# ordering as order-service's Dockerfile.
+RUN pnpm exec prisma generate
+
 # Build code
 RUN pnpm run build
 
-# Remove development dependencies
-RUN pnpm prune --prod
+# Deliberately NOT running `pnpm prune --prod` here: pnpm doesn't track
+# `prisma generate`'s output as part of the @prisma/client package's known
+# content, so prune deletes it — the container then crashes at startup
+# with "Cannot find module '.prisma/client/default'" (same tradeoff
+# order-service's Dockerfile documents).
 
 # Production stage
 FROM node:20-alpine AS runner

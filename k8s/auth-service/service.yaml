@@ -1,0 +1,16 @@
+# ClusterIP only, unlike the gateway: auth-service isn't meant to be
+# hit directly from outside the cluster, only proxied through the
+# gateway (and, until the gateway's own config is updated to point at
+# this in-cluster DNS name, still reached from the host over
+# host.docker.internal for now).
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+spec:
+  type: ClusterIP
+  selector:
+    app: auth-service
+  ports:
+    - port: 3001
+      targetPort: 3001

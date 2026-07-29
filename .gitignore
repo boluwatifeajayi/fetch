@@ -12,3 +12,9 @@ logs/
 !.env.*.example
 *.pem
 *.key
+
+# Same reasoning, applied to Kubernetes: a Secret manifest with real
+# values (DB passwords, key material) must never be committed — only
+# the placeholder .example template is tracked. See k8s/README.md.
+k8s/**/secret.yaml
+!k8s/**/secret.yaml.example

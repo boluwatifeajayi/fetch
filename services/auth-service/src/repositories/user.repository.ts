@@ -1,4 +1,11 @@
-import { PrismaClient } from "@prisma/client";
+// Default import + destructure, not `import { PrismaClient } from "@prisma/client"`:
+// under real ESM (this package.json has "type": "module"), Node can't
+// statically detect @prisma/client's named CJS exports, and throws
+// "Named export 'PrismaClient' not found" at runtime (Node 20, used in
+// our Docker image — tsx and newer local Node versions mask this). Same
+// fix as order-service's order.repository.ts.
+import pkg from "@prisma/client";
+const { PrismaClient } = pkg;
 import { PrismaPg } from "@prisma/adapter-pg";
 import { config } from "../config/index.js";
 
