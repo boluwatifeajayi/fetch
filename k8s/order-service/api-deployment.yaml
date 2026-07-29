@@ -1,0 +1,53 @@
+# order-api: HTTP only. No RabbitMQ connection of any kind — order
+# creation writes the order + outbox row in one Postgres transaction;
+# order-worker owns publishing that row (see worker-deployment.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-api
+  labels:
+    app: order-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: order-api
+  template:
+    metadata:
+      labels:
+        app: order-api
+    spec:
+      containers:
+        - name: order-api
+          image: fetch-order-api:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/server.js"]
+          ports:
+            - containerPort: 3003
+          envFrom:
+            - configMapRef:
+                name: order-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: order-secret
+                  key: DATABASE_URL
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 3003
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 3003
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: 3003
+            failureThreshold: 30
+            periodSeconds: 1

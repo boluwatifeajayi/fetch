@@ -1,0 +1,55 @@
+# order-worker: every piece of async work order-service does — the saga
+# consumer (driver.assigned/payment.refunded in, order.confirmed/
+# order.cancelled out) and the outbox publisher (order.created out).
+# No Service in front of it (see notes on the *-api Services) — nothing
+# reaches a worker over HTTP except kubelet's own probes against the pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-worker
+  labels:
+    app: order-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: order-worker
+  template:
+    metadata:
+      labels:
+        app: order-worker
+    spec:
+      containers:
+        - name: order-worker
+          image: fetch-order-worker:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/worker.js"]
+          ports:
+            - containerPort: 3013
+          envFrom:
+            - configMapRef:
+                name: order-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: order-secret
+                  key: DATABASE_URL
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 3013
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 3013
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: 3013
+            failureThreshold: 30
+            periodSeconds: 1
