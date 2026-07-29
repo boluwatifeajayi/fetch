@@ -1,0 +1,19 @@
+# Only otel-collector's exporter reaches port 4317 (see
+# otel-collector/configmap.yaml) — Jaeger's own OTLP receiver is never
+# hit directly by app services, same boundary docker-compose.yml
+# enforced by simply not publishing that port to the host.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+spec:
+  type: ClusterIP
+  selector:
+    app: jaeger
+  ports:
+    - port: 16686
+      targetPort: 16686
+      name: ui
+    - port: 4317
+      targetPort: 4317
+      name: otlp-grpc

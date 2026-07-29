@@ -1,0 +1,193 @@
+apiVersion: v1
+data:
+  contact-points.yaml: |
+    # Placeholder receivers for the 3 example alerts below. None of these
+    # point at real infrastructure yet — the webhook URL, email address, and
+    # PagerDuty integration key are all fakes. Swap in real credentials
+    # (ideally via Grafana's provisioning secret-file support or env vars,
+    # not committed in plaintext) before relying on these outside a demo.
+    apiVersion: 1
+
+    contactPoints:
+      - orgId: 1
+        name: slack-dlq
+        receivers:
+          - uid: fetch-slack-dlq
+            type: slack
+            settings:
+              url: "https://hooks.slack.com/services/REPLACE/WITH/REAL_WEBHOOK"
+              recipient: "#fetch-incidents"
+              text: |
+                {{ template "default.message" . }}
+            disableResolveMessage: false
+
+      - orgId: 1
+        name: email-success-rate
+        receivers:
+          - uid: fetch-email-success-rate
+            type: email
+            settings:
+              addresses: "oncall@example.com"
+              singleEmail: true
+            disableResolveMessage: false
+
+      - orgId: 1
+        name: pagerduty-outbox-backlog
+        receivers:
+          - uid: fetch-pagerduty-outbox-backlog
+            type: pagerduty
+            settings:
+              integrationKey: "REPLACE_WITH_REAL_PAGERDUTY_INTEGRATION_KEY"
+              severity: critical
+              class: "outbox-backlog"
+              component: "order-service"
+            disableResolveMessage: false
+  notification-policies.yaml: |
+    # Root policy falls back to Grafana's built-in default contact point
+    # (grafana-default-email, always present, unconfigured) — nothing routes
+    # there in practice since the 3 routes below match every alert this repo
+    # currently defines. continue: false on each so a match stops at that
+    # route rather than also notifying the default.
+    apiVersion: 1
+
+    policies:
+      - orgId: 1
+        receiver: grafana-default-email
+        group_by: ["grafana_folder", "alertname"]
+        routes:
+          - receiver: slack-dlq
+            object_matchers:
+              - ["alertname", "=", "DLQ has messages"]
+            continue: false
+          - receiver: email-success-rate
+            object_matchers:
+              - ["alertname", "=", "Order success rate below 95%"]
+            continue: false
+          - receiver: pagerduty-outbox-backlog
+            object_matchers:
+              - ["alertname", "=", "Outbox backlog above 100"]
+            continue: false
+  rules.yaml: |
+    # Light introduction to Grafana alerting, not a full strategy — 3
+    # examples, one per severity tier, each routed to a different channel
+    # (see notification-policies.yaml/contact-points.yaml). A real alerting
+    # strategy (paging policies, escalation, silences, runbooks) is a topic
+    # of its own.
+    apiVersion: 1
+
+    groups:
+      - orgId: 1
+        name: fetch-alerts
+        folder: Fetch
+        interval: 1m
+        rules:
+          - uid: fetch-dlq-not-empty
+            title: "DLQ has messages"
+            condition: C
+            for: 1m
+            noDataState: OK
+            execErrState: Alerting
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $values.A }} message(s) sitting in a dead letter queue."
+              description: "A consumer classified at least one message as poison (schema violation, unsupported version, or unclassified error) and dead-lettered it. Check Dashboard 3 (Messaging) -> Poison Messages by Category."
+            data:
+              - refId: A
+                relativeTimeRange: { from: 600, to: 0 }
+                datasourceUid: prometheus
+                model:
+                  editorMode: code
+                  expr: "sum(dlq_count_total)"
+                  instant: true
+                  range: false
+                  intervalMs: 1000
+                  maxDataPoints: 43200
+                  refId: A
+              - refId: C
+                relativeTimeRange: { from: 600, to: 0 }
+                datasourceUid: "__expr__"
+                model:
+                  type: threshold
+                  expression: A
+                  refId: C
+                  conditions:
+                    - evaluator: { type: gt, params: [0] }
+                      operator: { type: and }
+                      query: { params: ["A"] }
+                      reducer: { type: last, params: [] }
+
+          - uid: fetch-success-rate-below-95
+            title: "Order success rate below 95%"
+            condition: C
+            for: 5m
+            noDataState: OK
+            execErrState: Alerting
+            labels:
+              severity: high
+            annotations:
+              summary: "Order success rate is {{ $values.A }}%, below the 95% target."
+              description: "orders_confirmed_total / orders_created_total has dropped below 95% for 5 minutes. Check Dashboard 1 (Executive Overview) and Dashboard 4 (Saga Dashboard) -> Failure Points."
+            data:
+              - refId: A
+                relativeTimeRange: { from: 600, to: 0 }
+                datasourceUid: prometheus
+                model:
+                  editorMode: code
+                  expr: "100 * sum(orders_confirmed_total) / clamp_min(sum(orders_created_total), 1)"
+                  instant: true
+                  range: false
+                  intervalMs: 1000
+                  maxDataPoints: 43200
+                  refId: A
+              - refId: C
+                relativeTimeRange: { from: 600, to: 0 }
+                datasourceUid: "__expr__"
+                model:
+                  type: threshold
+                  expression: A
+                  refId: C
+                  conditions:
+                    - evaluator: { type: lt, params: [95] }
+                      operator: { type: and }
+                      query: { params: ["A"] }
+                      reducer: { type: last, params: [] }
+
+          - uid: fetch-outbox-backlog-above-100
+            title: "Outbox backlog above 100"
+            condition: C
+            for: 1m
+            noDataState: OK
+            execErrState: Alerting
+            labels:
+              severity: critical
+            annotations:
+              summary: "order-service's outbox backlog is {{ $values.A }} rows."
+              description: "Unpublished rows in order-service's outbox table have exceeded 100 — the outbox publisher likely can't reach RabbitMQ. Check Dashboard 3 (Messaging) -> Outbox Backlog and RabbitMQ connectivity."
+            data:
+              - refId: A
+                relativeTimeRange: { from: 600, to: 0 }
+                datasourceUid: prometheus
+                model:
+                  editorMode: code
+                  expr: "outbox_backlog"
+                  instant: true
+                  range: false
+                  intervalMs: 1000
+                  maxDataPoints: 43200
+                  refId: A
+              - refId: C
+                relativeTimeRange: { from: 600, to: 0 }
+                datasourceUid: "__expr__"
+                model:
+                  type: threshold
+                  expression: A
+                  refId: C
+                  conditions:
+                    - evaluator: { type: gt, params: [100] }
+                      operator: { type: and }
+                      query: { params: ["A"] }
+                      reducer: { type: last, params: [] }
+kind: ConfigMap
+metadata:
+  name: grafana-alerting

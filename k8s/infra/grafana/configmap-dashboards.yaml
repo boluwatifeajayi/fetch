@@ -1,0 +1,590 @@
+apiVersion: v1
+data:
+  01-executive-overview.json: |
+    {
+      "title": "Fetch - 1. Executive Overview",
+      "uid": "fetch-executive-overview",
+      "tags": ["fetch"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "refresh": "5s",
+      "time": { "from": "now-1h", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "Orders Created",
+          "type": "stat",
+          "gridPos": { "x": 0, "y": 0, "w": 5, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum(orders_created_total)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "blue", "value": null }] } }, "overrides": [] }
+        },
+        {
+          "id": 2,
+          "title": "Orders Confirmed",
+          "type": "stat",
+          "gridPos": { "x": 5, "y": 0, "w": 5, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum(orders_confirmed_total)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "green", "value": null }] } }, "overrides": [] }
+        },
+        {
+          "id": 3,
+          "title": "Orders Cancelled",
+          "type": "stat",
+          "gridPos": { "x": 10, "y": 0, "w": 5, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum(orders_cancelled_total)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "orange", "value": null }] } }, "overrides": [] }
+        },
+        {
+          "id": 4,
+          "title": "Success Rate",
+          "type": "stat",
+          "gridPos": { "x": 15, "y": 0, "w": 4, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "100 * sum(orders_confirmed_total) / clamp_min(sum(orders_created_total), 1)",
+              "datasource": { "type": "prometheus", "uid": "prometheus" }
+            }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "color": { "mode": "thresholds" },
+              "thresholds": { "steps": [{ "color": "red", "value": null }, { "color": "orange", "value": 80 }, { "color": "green", "value": 95 }] }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "id": 5,
+          "title": "Average Saga Duration",
+          "type": "stat",
+          "gridPos": { "x": 19, "y": 0, "w": 5, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(saga_duration_seconds_sum) / clamp_min(sum(saga_duration_seconds_count), 1)",
+              "datasource": { "type": "prometheus", "uid": "prometheus" }
+            }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": { "defaults": { "unit": "s", "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "blue", "value": null }] } }, "overrides": [] }
+        },
+        {
+          "id": 6,
+          "title": "Orders Created vs Confirmed vs Cancelled (rate)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 6, "w": 24, "h": 10 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "created", "expr": "sum(rate(orders_created_total[5m]))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "confirmed", "expr": "sum(rate(orders_confirmed_total[5m]))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "cancelled", "expr": "sum(rate(orders_cancelled_total[5m]))", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        }
+      ]
+    }
+  02-service-health.json: |
+    {
+      "title": "Fetch - 2. Service Health",
+      "uid": "fetch-service-health",
+      "tags": ["fetch"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "refresh": "5s",
+      "time": { "from": "now-1h", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "Request Rate (by service)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "refId": "A",
+              "legendFormat": "{{exported_job}}",
+              "expr": "sum(rate(http_requests_total[5m])) by (exported_job)",
+              "datasource": { "type": "prometheus", "uid": "prometheus" }
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 2,
+          "title": "Error Rate (5xx, by service)",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "refId": "A",
+              "legendFormat": "{{exported_job}}",
+              "expr": "sum(rate(http_requests_total{status=~\"5..\"}[5m])) by (exported_job)",
+              "datasource": { "type": "prometheus", "uid": "prometheus" }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": { "unit": "reqps", "color": { "mode": "palette-classic" }, "custom": { "lineWidth": 2 } },
+            "overrides": []
+          },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 3,
+          "title": "Gateway Latency (p50 / p95 / p99)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 8, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{exported_job=\"gateway\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{exported_job=\"gateway\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "p99", "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{exported_job=\"gateway\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 4,
+          "title": "Order Service Latency (p50 / p95 / p99)",
+          "type": "timeseries",
+          "gridPos": { "x": 8, "y": 8, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{exported_job=\"order-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{exported_job=\"order-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "p99", "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{exported_job=\"order-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 5,
+          "title": "Payment Service Latency (p50 / p95 / p99)",
+          "type": "timeseries",
+          "gridPos": { "x": 16, "y": 8, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{exported_job=\"payment-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{exported_job=\"payment-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "p99", "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{exported_job=\"payment-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 6,
+          "title": "Driver Matching Latency (p50 / p95 / p99)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 16, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{exported_job=\"driver-matching-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{exported_job=\"driver-matching-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "p99", "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{exported_job=\"driver-matching-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 7,
+          "title": "Notification Service Latency (p50 / p95 / p99)",
+          "type": "timeseries",
+          "gridPos": { "x": 8, "y": 16, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{exported_job=\"notification-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{exported_job=\"notification-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "p99", "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{exported_job=\"notification-service\"}[5m])) by (le))", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 8,
+          "title": "Requests by Status Code (by service)",
+          "type": "timeseries",
+          "gridPos": { "x": 16, "y": 16, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            {
+              "refId": "A",
+              "legendFormat": "{{exported_job}} {{status}}",
+              "expr": "sum(rate(http_requests_total[5m])) by (exported_job, status)",
+              "datasource": { "type": "prometheus", "uid": "prometheus" }
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        }
+      ]
+    }
+  03-messaging.json: |
+    {
+      "title": "Fetch - 3. Messaging",
+      "uid": "fetch-messaging",
+      "tags": ["fetch"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "refresh": "5s",
+      "time": { "from": "now-1h", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "Events Published/sec (by routing key)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{routing_key}}", "expr": "sum(rate(events_published_total[5m])) by (routing_key)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 2,
+          "title": "Events Consumed/sec (by routing key)",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{routing_key}}", "expr": "sum(rate(events_consumed_total[5m])) by (routing_key)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 3,
+          "title": "Retry Queue Usage",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 8, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "description": "Messages currently sitting in payment-service's transient-failure retry queue (30s delay before requeue).",
+          "targets": [
+            { "refId": "A", "legendFormat": "{{queue}}", "expr": "rabbitmq_queue_messages_ready{queue=~\".*retry.*\"}", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 4,
+          "title": "DLQ Arrivals/sec (by category)",
+          "type": "timeseries",
+          "gridPos": { "x": 8, "y": 8, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{category}}", "expr": "sum(rate(dlq_count_total[5m])) by (category)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 5,
+          "title": "Inbox Duplicates Prevented/sec",
+          "type": "timeseries",
+          "gridPos": { "x": 16, "y": 8, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{exported_job}}", "expr": "sum(rate(inbox_duplicates_prevented_total[5m])) by (exported_job)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 6,
+          "title": "Outbox Backlog (order-service)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 16, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "description": "Unpublished rows in order-service's outbox table. Should track near zero — sustained growth means the outbox publisher can't reach RabbitMQ.",
+          "targets": [
+            { "refId": "A", "legendFormat": "backlog", "expr": "outbox_backlog", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 7,
+          "title": "Queue Depth (all queues)",
+          "type": "timeseries",
+          "gridPos": { "x": 8, "y": 16, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{queue}}", "expr": "rabbitmq_queue_messages_ready", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 8,
+          "title": "Contract Validation Failures/sec",
+          "type": "timeseries",
+          "gridPos": { "x": 16, "y": 16, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{exported_job}} {{routing_key}}", "expr": "sum(rate(contract_validation_failures_total[5m])) by (exported_job, routing_key)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 9,
+          "title": "Poison Messages by Category",
+          "type": "barchart",
+          "gridPos": { "x": 0, "y": 24, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{category}}", "expr": "sum(dlq_count_total) by (category)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" } }
+        },
+        {
+          "id": 10,
+          "title": "Event Version Usage (by routing key)",
+          "type": "barchart",
+          "gridPos": { "x": 12, "y": 24, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{routing_key}} v{{schema_version}}", "expr": "sum(event_schema_version_total) by (routing_key, schema_version)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" } }
+        },
+        {
+          "id": 11,
+          "title": "Retry Rate/sec (by routing key)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 32, "w": 24, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{routing_key}}", "expr": "sum(rate(retry_count_total[5m])) by (routing_key)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        }
+      ]
+    }
+  04-saga.json: |
+    {
+      "title": "Fetch - 4. Saga Dashboard",
+      "uid": "fetch-saga",
+      "tags": ["fetch"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "refresh": "5s",
+      "time": { "from": "now-1h", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "Saga Lifecycle: Created -> Charged -> Assigned -> Notified",
+          "type": "bargauge",
+          "gridPos": { "x": 0, "y": 0, "w": 24, "h": 7 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "description": "Each stage's cumulative count. A healthy saga funnel narrows gently stage to stage; a stage that falls off a cliff is where orders are getting stuck.",
+          "targets": [
+            { "refId": "A", "legendFormat": "1. Orders Created", "expr": "sum(orders_created_total)", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "2. Payments Charged", "expr": "sum(payments_charged_total)", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "C", "legendFormat": "3. Drivers Assigned", "expr": "sum(assignment_success_total)", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "D", "legendFormat": "4. Notifications Sent", "expr": "sum(notifications_sent_total{type=\"ORDER_CONFIRMED\"})", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "continuous-BlPu" } }, "overrides": [] },
+          "options": { "displayMode": "gradient", "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"] } }
+        },
+        {
+          "id": 2,
+          "title": "Average Saga Duration",
+          "type": "stat",
+          "gridPos": { "x": 0, "y": 7, "w": 6, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum(saga_duration_seconds_sum) / clamp_min(sum(saga_duration_seconds_count), 1)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": { "defaults": { "unit": "s", "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "blue", "value": null }] } }, "overrides": [] }
+        },
+        {
+          "id": 3,
+          "title": "Cancellation %",
+          "type": "stat",
+          "gridPos": { "x": 6, "y": 7, "w": 6, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "100 * sum(orders_cancelled_total) / clamp_min(sum(orders_created_total), 1)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "color": { "mode": "thresholds" },
+              "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 5 }, { "color": "red", "value": 15 }] }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "id": 4,
+          "title": "Refund %",
+          "type": "stat",
+          "gridPos": { "x": 12, "y": 7, "w": 6, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "description": "Refunds as a share of successfully charged payments.",
+          "targets": [
+            { "refId": "A", "expr": "100 * sum(refunds_total) / clamp_min(sum(payments_charged_total), 1)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "auto" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "color": { "mode": "thresholds" },
+              "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 5 }, { "color": "red", "value": 15 }] }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "id": 5,
+          "title": "Saga Duration Trend (avg, 5m)",
+          "type": "timeseries",
+          "gridPos": { "x": 18, "y": 7, "w": 6, "h": 6 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "avg duration", "expr": "rate(saga_duration_seconds_sum[5m]) / clamp_min(rate(saga_duration_seconds_count[5m]), 1)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 6,
+          "title": "Failure Points: Driver Assignment Failures (by reason)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 13, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{reason}}", "expr": "sum(rate(assignment_failure_total[5m])) by (reason)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 7,
+          "title": "Failure Points: Poison / Dead-Lettered Events (by category)",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 13, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{category}}", "expr": "sum(rate(dlq_count_total[5m])) by (category)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        }
+      ]
+    }
+  05-infrastructure.json: |
+    {
+      "title": "Fetch - 5. Infrastructure",
+      "uid": "fetch-infrastructure",
+      "tags": ["fetch"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "refresh": "10s",
+      "time": { "from": "now-1h", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "PostgreSQL Connections (by database)",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "{{datname}}", "expr": "pg_stat_database_numbackends{datname!~\"template.*|postgres\"}", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 2,
+          "title": "RabbitMQ: Connections & Total Ready Messages",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "connections", "expr": "rabbitmq_connections", "datasource": { "type": "prometheus", "uid": "prometheus" } },
+            { "refId": "B", "legendFormat": "total ready messages", "expr": "sum(rabbitmq_queue_messages_ready)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 3,
+          "title": "Redis: Connected Clients & Memory Used",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "connected clients", "expr": "redis_connected_clients", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 4,
+          "title": "Redis: Memory Used",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "legendFormat": "memory used", "expr": "redis_memory_used_bytes", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 5,
+          "title": "Container CPU Usage",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "description": "Legend shows container ID prefixes rather than service names — on Docker Desktop for Mac, cAdvisor cannot resolve container names/labels through the Docker API (a known upstream limitation of the VM's docker.sock passthrough), so this stays on raw cgroup IDs. Correlate an ID with `docker ps --no-trunc` if needed.",
+          "targets": [
+            { "refId": "A", "legendFormat": "{{id}}", "expr": "sum(rate(container_cpu_usage_seconds_total{id=~\"/docker/.+\"}[5m])) by (id)", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "table", "placement": "right" }, "tooltip": { "mode": "multi" } }
+        },
+        {
+          "id": 6,
+          "title": "Container Memory Usage",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "description": "Same caveat as the CPU panel — legend is raw container IDs, not service names, due to a Docker Desktop for Mac cAdvisor limitation.",
+          "targets": [
+            { "refId": "A", "legendFormat": "{{id}}", "expr": "container_memory_working_set_bytes{id=~\"/docker/.+\"}", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+          ],
+          "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+          "options": { "legend": { "displayMode": "table", "placement": "right" }, "tooltip": { "mode": "multi" } }
+        }
+      ]
+    }
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards

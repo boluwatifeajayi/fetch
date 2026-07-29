@@ -1,3 +1,15 @@
+# Superseded by k8s/ as of the Kubernetes migration — every service
+# below (gateway through notification-worker) plus postgres, redis,
+# rabbitmq, otel-collector, jaeger, prometheus, grafana,
+# postgres-exporter, and redis-exporter now run as their k8s/
+# equivalents instead. Only `cadvisor` is still expected to run via
+# this file: it reads the host's real /var/run/docker.sock, which a
+# kind-hosted pod has no meaningful equivalent of (the kind node runs
+# containerd, not its own dockerd) — see k8s/infra/prometheus/
+# configmap.yaml's cadvisor scrape target for how Prometheus still
+# reaches it from inside the cluster. This file is kept as-is
+# (not trimmed) as a reference for what each k8s manifest was
+# translated from.
 services:
   gateway:
     build: ./gateway
