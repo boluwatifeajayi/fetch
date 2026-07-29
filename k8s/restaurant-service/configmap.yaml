@@ -8,8 +8,5 @@ data:
   ENV: "production"
   # auth-service has already migrated into the cluster.
   AUTH_SERVICE_URL: "http://auth-service:3001"
-  # Redis/Postgres haven't migrated yet — still docker-compose containers
-  # on the host, reached across the kind<->host boundary. Redis failing
-  # here just falls back to Postgres (cache-aside, fails open by design).
-  REDIS_URL: "redis://host.docker.internal:6379/0"
+  REDIS_URL: "redis://redis:6379/0"
   CORS_ALLOWED_ORIGINS: "http://localhost:5173"
