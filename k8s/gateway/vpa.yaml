@@ -1,0 +1,19 @@
+# updateMode: "Off" — recommendation only. The VPA recommender still
+# watches this Deployment's real usage and populates .status.recommendation
+# (see `kubectl describe vpa gateway`), but nothing ever acts on it —
+# no pod eviction/resize, no fighting with the HPA (hpa.yaml) also
+# targeting this Deployment on the same CPU metric. "Auto"/"Recreate"
+# mode would actively conflict with the HPA here: VPA resizing the
+# container's own request out from under it would shift what "50%
+# utilization" even means to the HPA mid-flight.
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: gateway
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  updatePolicy:
+    updateMode: "Off"
