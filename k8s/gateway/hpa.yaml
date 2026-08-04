@@ -1,0 +1,23 @@
+# Scales purely on CPU utilization (% of the container's own request,
+# not an absolute value — 50% of gateway's 50m request is the trigger
+# threshold). minReplicas matches what used to be the static count;
+# maxReplicas is a ceiling to stop a runaway feedback loop (e.g. a bug
+# that makes every request spin CPU) from unbounded scale-out.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50

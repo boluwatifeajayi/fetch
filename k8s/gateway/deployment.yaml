@@ -5,7 +5,10 @@ metadata:
   labels:
     app: gateway
 spec:
-  replicas: 2
+  # No replicas field — an HPA now owns this (see hpa.yaml). Leaving a
+  # static count here would fight it: the next `kubectl apply` of this
+  # file would reset replicas back to whatever's written here, briefly
+  # undoing whatever the HPA had scaled to until its next reconcile pass.
   selector:
     matchLabels:
       app: gateway
