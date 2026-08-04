@@ -24,6 +24,13 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3001
+          resources:
+            requests:
+              cpu: 75m
+              memory: 128Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
           envFrom:
             - configMapRef:
                 name: auth-config

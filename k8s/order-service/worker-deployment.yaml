@@ -26,6 +26,13 @@ spec:
           command: ["node", "dist/worker.js"]
           ports:
             - containerPort: 3013
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
           envFrom:
             - configMapRef:
                 name: order-config

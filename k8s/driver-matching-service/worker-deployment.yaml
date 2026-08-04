@@ -24,6 +24,13 @@ spec:
           command: ["sh", "-c", "uvicorn app.worker_main:app --host $HOST --port $WORKER_PORT"]
           ports:
             - containerPort: 3014
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 400m
+              memory: 320Mi
           envFrom:
             - configMapRef:
                 name: driver-config

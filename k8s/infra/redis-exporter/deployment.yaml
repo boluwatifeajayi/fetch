@@ -19,6 +19,13 @@ spec:
           image: oliver006/redis_exporter:v1.62.0
           ports:
             - containerPort: 9121
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
           env:
             - name: REDIS_ADDR
               value: "redis://redis:6379"

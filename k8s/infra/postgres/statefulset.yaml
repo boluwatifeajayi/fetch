@@ -24,6 +24,19 @@ spec:
           image: postgres:16
           ports:
             - containerPort: 5432
+          # Requests == limits, deliberately — this is the one Guaranteed-QoS
+          # workload in the whole stack (see Phase 5.1). Everything else is
+          # Burstable (limits > requests); Postgres is the piece where an
+          # eviction-under-pressure or a throttled-mid-checkpoint story is
+          # worst, so it gets the strongest scheduling/eviction guarantee
+          # Kubernetes offers instead of the general "let it burst" default.
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           env:
             - name: POSTGRES_USER
               value: "postgres"

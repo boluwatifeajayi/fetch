@@ -27,6 +27,13 @@ spec:
               name: health
             - containerPort: 8889
               name: prometheus
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
           volumeMounts:
             - name: config
               mountPath: /etc/otelcol-contrib/config.yaml
