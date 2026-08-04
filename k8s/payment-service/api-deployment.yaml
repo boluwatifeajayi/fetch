@@ -23,6 +23,13 @@ spec:
           command: ["sh", "-c", "uvicorn app.main:app --host $HOST --port $PORT"]
           ports:
             - containerPort: 3005
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 400m
+              memory: 320Mi
           envFrom:
             - configMapRef:
                 name: payment-config

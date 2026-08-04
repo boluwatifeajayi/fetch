@@ -28,6 +28,13 @@ spec:
               name: management
             - containerPort: 15692
               name: prometheus
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           volumeMounts:
             - name: config
               mountPath: /etc/rabbitmq/conf.d/99-prometheus.conf
