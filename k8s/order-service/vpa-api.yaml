@@ -1,0 +1,13 @@
+# Recommendation-only — see gateway/vpa.yaml for the full rationale
+# (this one also coexists with an HPA, hpa-order-api.yaml, on order-api).
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: order-api
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: order-api
+  updatePolicy:
+    updateMode: "Off"
