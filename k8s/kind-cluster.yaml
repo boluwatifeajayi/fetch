@@ -3,7 +3,28 @@ apiVersion: kind.x-k8s.io/v1alpha4
 name: fetch
 nodes:
   - role: control-plane
+    # ingress-ready is the label kind's own ingress-nginx manifest
+    # (deploy/static/provider/kind/deploy.yaml) node-selects on — the
+    # controller binds directly to hostPort 80/443 on whichever node
+    # carries this label, which is why 80/443 have to be mapped here at
+    # cluster-creation time (kind's extraPortMappings can't be added to
+    # a running cluster) rather than via a Service NodePort like every
+    # other cluster-external access point in this repo.
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
     extraPortMappings:
+      # Gateway's original direct NodePort access — kept for continuity,
+      # even though the Ingress (api.fetch.local) is the intended path now.
       - containerPort: 30000
         hostPort: 8080
+        protocol: TCP
+      - containerPort: 80
+        hostPort: 80
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 443
         protocol: TCP

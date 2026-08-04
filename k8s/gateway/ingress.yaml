@@ -1,0 +1,25 @@
+# Host-based routing, not the NodePort at localhost:8080 (kept for
+# continuity, but not the intended path anymore) — this is how a real
+# cluster exposes a service: one Ingress controller on ports 80/443,
+# routing by Host header to whichever Service actually owns that name.
+# Requires `127.0.0.1 api.fetch.local` in /etc/hosts (kind has no real
+# DNS of its own to register this name against).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: api.fetch.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 3000

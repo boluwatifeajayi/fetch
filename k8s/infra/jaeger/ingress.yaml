@@ -1,0 +1,21 @@
+# Requires `127.0.0.1 jaeger.fetch.local` in /etc/hosts. Only the UI
+# port (16686) is exposed here — Jaeger's OTLP receiver (4317) stays
+# ClusterIP-only, reached exclusively by otel-collector, same boundary
+# docker-compose.yml enforced by simply not publishing that port.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: jaeger
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: jaeger.fetch.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: jaeger
+                port:
+                  number: 16686
