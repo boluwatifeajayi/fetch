@@ -41,6 +41,91 @@ Started as a straightforward microservices scaffold and has since gone through s
 
 Every service is a saga/messaging participant potential, but only the ones that actually publish or consume today are wired up — see [Async Messaging & the Order Saga](#async-messaging--the-order-saga) below.
 
+### Kubernetes Deployment Architecture
+
+The diagram above is the logical service view; this is how it actually runs since the migration to Kubernetes (see `k8s/`) — every service, database, and piece of infra as a cluster-native resource, fronted by an Ingress instead of host ports.
+
+```mermaid
+flowchart TD
+    WEB["Web & Mobile Clients<br/><i>Customers, restaurants, and drivers</i>"]
+
+    WEB -->|HTTPS| ING
+
+    subgraph K8s["Kubernetes Cluster · Platform Layer"]
+        direction TB
+
+        subgraph Edge["Edge"]
+            ING["Ingress Controller<br/><i>Routes external traffic into the cluster</i>"]
+            GW["API Gateway<br/><i>Single entry point for client requests</i>"]
+            ING --> GW
+        end
+
+        subgraph App["Application Layer — Polyglot Microservices (Node.js · TypeScript · Python · FastAPI)"]
+            AUTH["Auth Service<br/><i>Issues and validates JWT access tokens</i>"]
+            REST["Restaurant Service<br/><i>Owns menus and restaurant data</i>"]
+            ORDER["Order Service<br/><i>Owns order lifecycle, starts sagas</i>"]
+            PAY["Payment Service<br/><i>Processes payments, emits payment events</i>"]
+            DRIVER["Driver Matching Service<br/><i>Assigns the best available driver</i>"]
+            NOTIF["Notification Service<br/><i>Sends customer and driver updates</i>"]
+        end
+
+        GW -->|REST / HTTP| AUTH
+        GW --> REST
+        GW --> ORDER
+        GW --> PAY
+        GW --> DRIVER
+        GW --> NOTIF
+
+        subgraph Data["Data Layer — Database per Service"]
+            AUTHDB[("Auth DB<br/>PostgreSQL")]
+            RESTDB[("Restaurant DB<br/>PostgreSQL")]
+            REDIS[("Redis<br/>Fast cache for hot restaurant data")]
+            ORDERDB[("Order DB<br/>PostgreSQL")]
+            PAYDB[("Payment DB<br/>PostgreSQL")]
+            DRIVERDB[("Driver DB<br/>PostgreSQL")]
+            NOTIFDB[("Notification DB<br/>PostgreSQL")]
+        end
+
+        AUTH --> AUTHDB
+        REST --> RESTDB
+        REST --> REDIS
+        ORDER --> ORDERDB
+        PAY --> PAYDB
+        DRIVER --> DRIVERDB
+        NOTIF --> NOTIFDB
+
+        subgraph Msg["Messaging Layer"]
+            MQ["RabbitMQ<br/><i>Asynchronous event backbone</i>"]
+            SAGA["Saga Pattern — Choreography<br/><i>Event-driven distributed transactions</i>"]
+            WORKERS["Background Workers<br/><i>Consume events for long-running work</i>"]
+            MQ --> SAGA
+            MQ -->|events| WORKERS
+        end
+
+        ORDER -.->|publish / consume| MQ
+        PAY -.->|publish / consume| MQ
+        DRIVER -.->|publish / consume| MQ
+        NOTIF -.->|publish / consume| MQ
+
+        subgraph Obs["Observability Layer"]
+            OTEL["OpenTelemetry Collector<br/><i>Central pipeline for traces, metrics, logs</i>"]
+            PROM["Prometheus<br/><i>Stores and queries service metrics</i>"]
+            JAEGER["Jaeger<br/><i>Distributed request tracing</i>"]
+            GRAF["Grafana<br/><i>Visualizes metrics and operational health</i>"]
+            OTEL --> PROM --> GRAF
+            OTEL --> JAEGER
+        end
+
+        AUTH -.->|OTLP: traces · metrics · logs| OTEL
+        ORDER -.-> OTEL
+        PAY -.-> OTEL
+        DRIVER -.-> OTEL
+        NOTIF -.-> OTEL
+
+        CAP["<b>Platform Capabilities</b><br/>Deployments · StatefulSets · Services · HPA · Requests &amp; Limits<br/>ConfigMaps · Secrets · Persistent Volumes<br/>Helm · Kustomize · Argo CD GitOps<br/><i>Declarative delivery, autoscaling and self-healing</i>"]
+    end
+```
+
 ---
 
 ## Services
