@@ -1,0 +1,23 @@
+# order-worker is deliberately not autoscaled the same way — it's a
+# single logical consumer of the saga-events queue and the outbox poll
+# loop; scaling it needs the same care RabbitMQ competing-consumers
+# already gets elsewhere in this codebase (Inbox pattern, etc.), not a
+# blind CPU-based HPA. Only order-api, the stateless HTTP tier, gets one.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: order-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: order-api
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50

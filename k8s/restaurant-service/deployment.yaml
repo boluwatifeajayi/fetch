@@ -5,7 +5,8 @@ metadata:
   labels:
     app: restaurant-service
 spec:
-  replicas: 1
+  # No replicas field — an HPA now owns this (see hpa.yaml). See
+  # gateway/deployment.yaml's identical note for why.
   selector:
     matchLabels:
       app: restaurant-service
