@@ -1,8 +1,10 @@
-# Fetch — Food Delivery Platform
+# Fetch: Event-Driven Microservices Platform
 
-A microservices-based food delivery backend, inspired by Deliveroo / DoorDash. Each service is independently deployable, owns its own database, and communicates over HTTP (REST) through an API gateway, with a growing set of async, event-driven flows over RabbitMQ.
+A polyglot microservices system built around distributed-transaction correctness. Six independently deployable services, each owning its own PostgreSQL database, communicating over REST through an API gateway with RS256-signed JWTs verified independently at every service boundary, and a choreographed saga coordinating order, payment and driver assignment over RabbitMQ.
 
-Started as a straightforward microservices scaffold and has since gone through several deliberate hardening phases: structured observability, timeouts/retries/circuit breakers, Redis caching, async messaging, and a choreographed saga coordinating order → payment → driver assignment across services.
+Order fulfilment is the problem domain. The engineering focus is what sits underneath it: idempotency keys, the inbox pattern, dead letter queues, retries and circuit breakers for failure isolation, end-to-end OpenTelemetry tracing to Jaeger with metrics to Prometheus and Grafana, and a Kubernetes deployment with horizontal and vertical autoscaling provisioned as Infrastructure as Code in Terraform.
+
+Built in deliberate hardening phases rather than all at once: structured observability, timeouts and retries, Redis caching, async messaging, then the saga, then the migration to Kubernetes and Terraform.
 
 ---
 
