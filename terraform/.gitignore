@@ -1,0 +1,33 @@
+# Local .terraform directories
+**/.terraform/*
+
+# State files — these can contain secrets in plain text (DB passwords,
+# generated certs, etc.) even when the resources themselves don't look
+# sensitive. Never commit these, same reasoning as k8s/**/secret.yaml.
+*.tfstate
+*.tfstate.*
+
+# Crash log files
+crash.log
+crash.*.log
+
+# Exclude all .tfvars files, since they are likely to contain sensitive
+# data, like environment-specific values. Only the .example templates
+# are tracked — same convention as .env/.env.example and
+# k8s/**/secret.yaml.example elsewhere in this repo.
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+# Ignore override files, generally used to override resources locally
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Ignore CLI configuration files
+.terraformrc
+terraform.rc
+
+# Lock file IS committed on purpose (pins provider versions across
+# machines/CI) — do not add .terraform.lock.hcl here.

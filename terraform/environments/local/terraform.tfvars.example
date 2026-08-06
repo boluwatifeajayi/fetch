@@ -1,0 +1,9 @@
+# Both variables already default to the right values for this
+# project's kind cluster (see k8s/kind-cluster.yaml — cluster name
+# "fetch" becomes kubeconfig context "kind-fetch"), so this file isn't
+# required to run `terraform plan`/`apply` here. Copy to
+# terraform.tfvars (gitignored) only if your kubeconfig lives somewhere
+# non-standard or you're pointed at a differently-named cluster.
+
+kubeconfig_path    = "~/.kube/config"
+kubeconfig_context = "kind-fetch"
